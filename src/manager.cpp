@@ -10,7 +10,9 @@ const UINT_PTR TIMER_SYNC = 1;
 const UINT_PTR TIMER_POLL = 2;
 const UINT WM_WT_RUNCMDS = WM_APP + 1;
 const UINT WM_WT_CLEANUP = WM_APP + 2;
-const DWORD kAlignWindowMs = 5000;  // new windows activated within this time get aligned
+const DWORD kRecentMs = 1500;   // a new window may stay on screen this long before it is activated
+const DWORD kSettleMs = 1000;   // keep a newly shown window in its group's place (Excel may move it once)
+const HRESULT XL_E_BUSY = (HRESULT)0x800AC472;  // Excel is busy, e.g. a cell is being edited
 
 bool IsUrl(const std::wstring& s) {
     return _wcsnicmp(s.c_str(), L"http://", 7) == 0 || _wcsnicmp(s.c_str(), L"https://", 8) == 0;
@@ -43,6 +45,52 @@ void OpenFolder(const std::wstring& fullName, const std::wstring& dir) {
         if (SUCCEEDED(hr)) return;
     }
     if (!dir.empty()) ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+// No show/hide animation for workbook windows, so switching tabs is instant.
+void DisableTransitions(HWND h) {
+    typedef HRESULT(WINAPI * PFN)(HWND, DWORD, LPCVOID, DWORD);
+    static PFN pSet = [] {
+        HMODULE m = GetModuleHandleW(L"dwmapi.dll");
+        if (!m) m = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        return m ? reinterpret_cast<PFN>(GetProcAddress(m, "DwmSetWindowAttribute")) : nullptr;
+    }();
+    if (pSet && h) {
+        BOOL on = TRUE;
+        pSet(h, 3 /* DWMWA_TRANSITIONS_FORCEDISABLED */, &on, sizeof(on));
+    }
+}
+
+// Ctrl+Alt+Left / Ctrl+Alt+Right: previous / next tab.
+LRESULT CALLBACK KeyboardProc(int code, WPARAM vk, LPARAM lp) {
+    if (code == HC_ACTION && !(lp & 0x80000000) && (vk == VK_LEFT || vk == VK_RIGHT) &&
+        (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000) && !(GetKeyState(VK_SHIFT) & 0x8000) &&
+        !(GetKeyState(VK_LWIN) & 0x8000) && !(GetKeyState(VK_RWIN) & 0x8000)) {
+        HWND focus = GetFocus();
+        HWND root = GetAncestor(focus ? focus : GetActiveWindow(), GA_ROOT);
+        try {
+            if (root && g_mgr.OnHotkey(root, vk == VK_RIGHT)) return 1;  // handled: Excel does not see it
+        } catch (...) {
+        }
+    }
+    return CallNextHookEx(nullptr, code, vk, lp);
+}
+
+// Puts a new Excel window where its tab group is before it is ever shown (no flashing).
+LRESULT CALLBACK CbtProc(int code, WPARAM wp, LPARAM lp) {
+    if (code == HCBT_CREATEWND && lp) {
+        CBT_CREATEWNDW* c = reinterpret_cast<CBT_CREATEWNDW*>(lp);
+        if (c->lpcs && !(c->lpcs->style & WS_CHILD)) {
+            wchar_t cls[16] = L"";
+            if (GetClassNameW(reinterpret_cast<HWND>(wp), cls, 16) && !lstrcmpW(cls, L"XLMAIN")) {
+                try {
+                    g_mgr.OnFrameCreating(reinterpret_cast<HWND>(wp), c->lpcs);
+                } catch (...) {
+                }
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, code, wp, lp);
 }
 }  // namespace
 
@@ -112,7 +160,7 @@ bool Manager::Start(IDispatch* app) {
         registered = RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
     }
     // Create the message window per-monitor DPI aware: window positions computed while handling
-    // its messages (single-window mode) are then in physical pixels on every monitor.
+    // its messages are then in physical pixels on every monitor.
     typedef HANDLE(WINAPI * PFN_SetThreadCtx)(HANDLE);
     static PFN_SetThreadCtx pSetCtx = reinterpret_cast<PFN_SetThreadCtx>(
         GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetThreadDpiAwarenessContext"));
@@ -140,16 +188,26 @@ bool Manager::Start(IDispatch* app) {
     }
     if (!cookie_) Log(L"Excel events are unavailable; using polling only.");
 
+    // Thread-local hooks on Excel's UI thread (no DLL injection): keyboard shortcuts, and
+    // placing new Excel windows where their tab group is.
+    kbdHook_ = SetWindowsHookExW(WH_KEYBOARD, KeyboardProc, nullptr, GetCurrentThreadId());
+    cbtHook_ = SetWindowsHookExW(WH_CBT, CbtProc, nullptr, GetCurrentThreadId());
+    if (!kbdHook_ || !cbtHook_) Log(L"Installing hooks failed (error %lu)", GetLastError());
+
     running_ = true;
+    synced_ = false;
     CheckTheme();
     SetTimer(msgWnd_, TIMER_POLL, 1000, nullptr);
     ScheduleSync(0);
     return true;
 }
 
-void Manager::Stop() {
+void Manager::Stop(bool restoreWindows) {
     bool was = running_;
     running_ = false;
+    if (kbdHook_) UnhookWindowsHookEx(kbdHook_);
+    if (cbtHook_) UnhookWindowsHookEx(cbtHook_);
+    kbdHook_ = cbtHook_ = nullptr;
     if (cp_) {
         if (cookie_) cp_->Unadvise(cookie_);
         cp_->Release();
@@ -161,6 +219,8 @@ void Manager::Stop() {
         sink_->Release();
         sink_ = nullptr;
     }
+    if (restoreWindows) ShowAllHidden();  // never leave a workbook window invisible
+    hidden_.clear();
     DetachAll();
     if (msgWnd_) {
         KillTimer(msgWnd_, TIMER_SYNC);
@@ -172,35 +232,18 @@ void Manager::Stop() {
     syncTimer_ = false;
     tabs_.clear();
     pending_.clear();
+    groups_.clear();
+    recent_.clear();
+    createdIn_.clear();
     attachFailures_.clear();
-    pendingAlign_.clear();
+    hideLog_.clear();
+    unmanaged_.clear();
     lastActive_ = nullptr;
     app_.reset();
     if (was) Log(L"Disconnected.");
 }
 
 void Manager::OnStartupComplete() { ScheduleSync(0); }
-
-// Called (via the frame subclass in host.cpp) when a workbook window has just been minimised.
-void Manager::OnFrameMinimized(HWND frame) {
-    if (!running_ || !g_settings.alignWindows || groupMinimizing_ || IndexOf(frame) < 0) return;
-    PostCmd(CMD_MINIMIZE_GROUP, frame, frame);
-}
-
-// All workbook windows sit on top of each other in single-window mode, so minimising the front
-// one would just uncover the next workbook. Minimise the others on the same monitor as well.
-void Manager::MinimizeGroup(HWND minimized) {
-    if (!g_settings.alignWindows || !IsWindow(minimized) || !IsIconic(minimized)) return;
-    HMONITOR mon = MonitorFromWindow(minimized, MONITOR_DEFAULTTONEAREST);  // uses the restore position
-    std::vector<HWND> others;
-    for (const TabInfo& t : tabs_)
-        if (t.hwnd != minimized && IsWindowVisible(t.hwnd) && !IsIconic(t.hwnd) &&
-            MonitorFromWindow(t.hwnd, MONITOR_DEFAULTTONEAREST) == mon)
-            others.push_back(t.hwnd);
-    groupMinimizing_ = true;
-    for (HWND h : others) ShowWindow(h, SW_SHOWMINNOACTIVE);
-    groupMinimizing_ = false;
-}
 
 void Manager::OnExcelEvent(DISPID id) {
     switch (id) {
@@ -297,7 +340,6 @@ bool Manager::Enumerate(std::vector<TabInfo>& out) {
         for (long j = 1; j <= wn; ++j) {
             Disp w = wins.Item(j);
             if (!w) { partial = true; continue; }
-            if (!w.GetBool(L"Visible", true)) continue;  // e.g. PERSONAL.XLSB
             HRESULT hh = S_OK;
             HWND h = w.GetHwnd(L"Hwnd", &hh);
             if (!h) {
@@ -308,6 +350,14 @@ bool Manager::Enumerate(std::vector<TabInfo>& out) {
                 continue;
             }
             if (!IsWindow(h)) continue;
+            if (!w.GetBool(L"Visible", true)) {
+                // Hidden in Excel (View > Hide, PERSONAL.XLSB): no tab - unless we hid it ourselves.
+                if (std::find(hidden_.begin(), hidden_.end(), h) == hidden_.end()) continue;
+                if (!loggedHiddenVisible_) {
+                    LogV(L"Excel reports windows hidden by the add-in as invisible");
+                    loggedHiddenVisible_ = true;
+                }
+            }
             bool dup = false;
             for (const TabInfo& t : out)
                 if (t.hwnd == h) { dup = true; break; }
@@ -331,6 +381,14 @@ HWND Manager::ActiveHwnd() {
     return aw ? aw.GetHwnd(L"Hwnd") : nullptr;
 }
 
+// True while Excel cannot take commands, e.g. while a cell is being edited.
+bool Manager::ExcelBusy() {
+    HRESULT hr = S_OK;
+    bool ready = app_.GetBool(L"Ready", true, &hr);
+    if (hr == XL_E_BUSY) return true;
+    return SUCCEEDED(hr) && !ready;
+}
+
 void Manager::SyncNow() {
     if (!running_ || syncing_) return;
     syncing_ = true;
@@ -339,38 +397,59 @@ void Manager::SyncNow() {
         syncing_ = false;
         return;
     }
-    // Keep the user's tab order; append windows we have not seen before.
+    DWORD now = GetTickCount();
+    // Keep the user's tab order and groups; append windows we have not seen before.
     std::vector<TabInfo> merged;
     merged.reserve(found.size());
-    std::vector<HWND> added;
     for (const TabInfo& t : tabs_)
-        for (const TabInfo& f : found)
-            if (f.hwnd == t.hwnd) { merged.push_back(f); break; }
-    for (const TabInfo& f : found) {
+        for (TabInfo& f : found)
+            if (f.hwnd == t.hwnd) {
+                f.group = t.group;
+                merged.push_back(f);
+                break;
+            }
+    for (TabInfo& f : found) {
         bool known = false;
         for (const TabInfo& m : merged)
             if (m.hwnd == f.hwnd) { known = true; break; }
-        if (!known) { merged.push_back(f); added.push_back(f.hwnd); }
+        if (!known) {
+            f.group = 0;
+            merged.push_back(f);
+            if (synced_) recent_.push_back({ f.hwnd, now });
+        }
     }
+    synced_ = true;
+
+    recent_.erase(std::remove_if(recent_.begin(), recent_.end(),
+                                 [now](const Recent& r) { return now - r.when > kRecentMs || !IsWindow(r.hwnd); }),
+                  recent_.end());
+    hidden_.erase(std::remove_if(hidden_.begin(), hidden_.end(), [](HWND h) { return !IsWindow(h); }), hidden_.end());
+    unmanaged_.erase(std::remove_if(unmanaged_.begin(), unmanaged_.end(), [](HWND h) { return !IsWindow(h); }),
+                     unmanaged_.end());
+    hideLog_.erase(std::remove_if(hideLog_.begin(), hideLog_.end(),
+                                  [](const std::pair<HWND, std::vector<DWORD>>& e) { return !IsWindow(e.first); }),
+                   hideLog_.end());
+
+    if (Grouping()) {
+        AssignGroups(merged);
+    } else {
+        for (TabInfo& t : merged) t.group = 0;
+        groups_.clear();
+    }
+    createdIn_.erase(std::remove_if(createdIn_.begin(), createdIn_.end(),
+                                    [&merged](const std::pair<HWND, int>& c) {
+                                        if (!IsWindow(c.first)) return true;
+                                        for (const TabInfo& t : merged)
+                                            if (t.hwnd == c.first) return true;  // assigned
+                                        return false;
+                                    }),
+                     createdIn_.end());
     bool changed = merged != tabs_;
     tabs_.swap(merged);
 
     HWND active = ActiveHwnd();
-    DWORD now = GetTickCount();
-    // Single-window mode: a workbook that was just opened/created takes the place of the window
-    // that was active before it.
-    if (lastActive_ && IsWindow(lastActive_) && IndexOf(lastActive_) >= 0)
-        for (HWND h : added) pendingAlign_.push_back({ h, lastActive_, now });
-    for (size_t i = 0; i < pendingAlign_.size();) {
-        PendingAlign& p = pendingAlign_[i];
-        bool expired = (now - p.when) > kAlignWindowMs || !IsWindow(p.hwnd) || !IsWindow(p.ref);
-        if (!expired && p.hwnd == active) {
-            if (g_settings.alignWindows && p.ref != active) AlignWindow(p.hwnd, p.ref);
-            expired = true;
-        }
-        if (expired) pendingAlign_.erase(pendingAlign_.begin() + i);
-        else ++i;
-    }
+    // While Excel itself is hidden (Application.Visible = False, e.g. by a macro) leave windows alone.
+    if (Grouping() && app_.GetBool(L"Visible", true)) Reconcile(active, now);
     if (active && IndexOf(active) >= 0) lastActive_ = active;
 
     UpdateHosts();
@@ -423,6 +502,7 @@ void Manager::UpdateHosts() {
         Host* h = new Host(frame);
         if (h->Attach()) {
             hosts_.push_back(h);
+            DisableTransitions(frame);
             LogV(L"Tabs attached to window %p (%ls)", frame, tabs_[k].caption.c_str());
         } else {
             h->Detach();
@@ -469,13 +549,501 @@ void Manager::CheckTheme() {
     }
 }
 
-void Manager::MoveTab(int from, int to) {
-    int n = (int)tabs_.size();
-    if (from < 0 || from >= n || to < 0 || to >= n || from == to) return;
+void Manager::MoveTabBefore(HWND moving, HWND before) {
+    int from = IndexOf(moving);
+    if (from < 0 || moving == before) return;
     TabInfo t = tabs_[from];
     tabs_.erase(tabs_.begin() + from);
+    int to = before ? IndexOf(before) : -1;
+    if (to < 0) {  // after the last tab of the same window
+        to = (int)tabs_.size();
+        for (int i = (int)tabs_.size() - 1; i >= 0; --i)
+            if (!Grouping() || tabs_[i].group == t.group) { to = i + 1; break; }
+    }
     tabs_.insert(tabs_.begin() + to, t);
     InvalidateStrips(true);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tab groups. In single-window mode every group is one window on screen: the workbook windows
+// of a group share one position and only the selected one is visible; the others are hidden
+// (no taskbar button, not in Alt+Tab) until their tab is clicked.
+
+Manager::GroupInfo* Manager::FindGroup(int id) {
+    for (GroupInfo& g : groups_)
+        if (g.id == id) return &g;
+    return nullptr;
+}
+
+int Manager::NewGroup() {
+    GroupInfo g;
+    g.id = nextGroup_++;
+    groups_.push_back(g);
+    return g.id;
+}
+
+int Manager::GroupOf(HWND h) const {
+    int i = IndexOf(h);
+    return i >= 0 ? tabs_[i].group : 0;
+}
+
+int Manager::GroupSize(int id) const {
+    int n = 0;
+    for (const TabInfo& t : tabs_)
+        if (t.group == id) ++n;
+    return n;
+}
+
+std::vector<HWND> Manager::Members(int id) const {
+    std::vector<HWND> m;
+    for (const TabInfo& t : tabs_)
+        if (t.group == id) m.push_back(t.hwnd);
+    return m;
+}
+
+HWND Manager::Neighbor(int id, HWND leaving) const {
+    std::vector<HWND> m = Members(id);
+    auto it = std::find(m.begin(), m.end(), leaving);
+    if (it == m.end()) return m.empty() ? nullptr : m.front();
+    if (it + 1 != m.end()) return *(it + 1);
+    if (it != m.begin()) return *(it - 1);
+    return nullptr;
+}
+
+void Manager::SetGroup(HWND h, int id, bool toEnd) {
+    int i = IndexOf(h);
+    if (i < 0) return;
+    tabs_[i].group = id;
+    if (!toEnd) return;
+    TabInfo t = tabs_[i];
+    tabs_.erase(tabs_.begin() + i);
+    int to = (int)tabs_.size();
+    for (int k = (int)tabs_.size() - 1; k >= 0; --k)
+        if (tabs_[k].group == id) { to = k + 1; break; }
+    tabs_.insert(tabs_.begin() + to, t);
+}
+
+void Manager::StripTabs(HWND frame, std::vector<HWND>& out) const {
+    out.clear();
+    int gid = Grouping() ? GroupOf(frame) : 0;
+    for (const TabInfo& t : tabs_)
+        if (!gid || t.group == gid) out.push_back(t.hwnd);
+}
+
+void Manager::OtherGroups(HWND frame, std::vector<GroupLabel>& out) const {
+    out.clear();
+    if (!Grouping()) return;
+    int mine = GroupOf(frame);
+    for (const GroupInfo& g : groups_) {
+        if (g.id == mine) continue;
+        std::vector<HWND> m = Members(g.id);
+        if (m.empty()) continue;
+        HWND head = (g.shown && GroupOf(g.shown) == g.id) ? g.shown : m.front();
+        const TabInfo* t = Find(head);
+        std::wstring label = t ? t->caption : std::wstring(L"Window");
+        if (m.size() > 1) label += L"  (+" + std::to_wstring(m.size() - 1) + L" more)";
+        out.push_back({ g.id, label });
+    }
+}
+
+bool Manager::IsRecent(HWND h, DWORD now) const {
+    for (const Recent& r : recent_)
+        if (r.hwnd == h && now - r.when <= kRecentMs) return true;
+    return false;
+}
+
+void Manager::Snapshot(GroupInfo& g) {
+    HWND w = g.shown;
+    if (!w || !IsWindow(w) || !IsWindowVisible(w) || IsIconic(w)) return;
+    WINDOWPLACEMENT p = {};
+    p.length = sizeof(p);
+    if (!GetWindowPlacement(w, &p)) return;
+    g.place = p;
+    GetWindowRect(w, &g.rect);
+    g.maximized = IsZoomed(w) != FALSE;
+    g.hasPlace = true;
+}
+
+bool Manager::AtPlace(HWND w, const GroupInfo& g) const {
+    if (!g.hasPlace) return true;
+    if (IsIconic(w)) return false;
+    if (g.maximized)
+        return IsZoomed(w) && MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) ==
+                                  MonitorFromRect(&g.rect, MONITOR_DEFAULTTONEAREST);
+    if (IsZoomed(w)) return false;
+    RECT r;
+    GetWindowRect(w, &r);
+    return EqualRect(&r, &g.rect) != FALSE;
+}
+
+// Shows (and activates) a window exactly where its group is.
+void Manager::PlaceAndShow(HWND w, const GroupInfo& g) {
+    placing_ = true;
+    DisableTransitions(w);
+    if (g.hasPlace) {
+        WINDOWPLACEMENT p = g.place;
+        p.length = sizeof(p);
+        p.flags = 0;
+        p.showCmd = g.maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+        SetWindowPlacement(w, &p);
+        if (g.maximized) {
+            HMONITOR want = MonitorFromRect(&g.rect, MONITOR_DEFAULTTONEAREST);
+            if (MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) != want) {
+                MONITORINFO mi = {};
+                mi.cbSize = sizeof(mi);
+                if (GetMonitorInfoW(want, &mi)) {
+                    ShowWindow(w, SW_RESTORE);
+                    SetWindowPos(w, nullptr, mi.rcWork.left, mi.rcWork.top, mi.rcWork.right - mi.rcWork.left,
+                                 mi.rcWork.bottom - mi.rcWork.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                    ShowWindow(w, SW_MAXIMIZE);
+                }
+            }
+        } else {
+            RECT r;
+            GetWindowRect(w, &r);
+            if (!EqualRect(&r, &g.rect))
+                SetWindowPos(w, nullptr, g.rect.left, g.rect.top, g.rect.right - g.rect.left,
+                             g.rect.bottom - g.rect.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+    } else {
+        ShowWindow(w, IsIconic(w) ? SW_RESTORE : SW_SHOW);
+    }
+    placing_ = false;
+    hidden_.erase(std::remove(hidden_.begin(), hidden_.end(), w), hidden_.end());
+}
+
+// Shows a hidden window of a group without activating it (used while Excel closes a window).
+void Manager::ShowNoActivate(HWND w, const GroupInfo& g) {
+    placing_ = true;
+    DisableTransitions(w);
+    if (g.hasPlace && !g.maximized && !IsZoomed(w) && !IsIconic(w))
+        SetWindowPos(w, nullptr, g.rect.left, g.rect.top, g.rect.right - g.rect.left, g.rect.bottom - g.rect.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);  // still hidden: moves invisibly
+    ShowWindow(w, SW_SHOWNA);
+    placing_ = false;
+    hidden_.erase(std::remove(hidden_.begin(), hidden_.end(), w), hidden_.end());
+    if (GroupInfo* gg = FindGroup(g.id)) {
+        if (!AtPlace(w, *gg)) {  // size/state still off: fix it as soon as it is active
+            gg->settleHwnd = w;
+            gg->settleUntil = GetTickCount() + kSettleMs;
+            gg->settleTries = 0;
+        }
+    }
+}
+
+void Manager::HideWindow(HWND h) {
+    if (!IsWindow(h) || std::find(unmanaged_.begin(), unmanaged_.end(), h) != unmanaged_.end()) return;
+    if (std::find(hidden_.begin(), hidden_.end(), h) == hidden_.end()) hidden_.push_back(h);
+    if (!IsWindowVisible(h)) return;
+    DisableTransitions(h);
+    placing_ = true;
+    ShowWindow(h, SW_HIDE);
+    placing_ = false;
+}
+
+void Manager::ShowAllHidden() {
+    std::vector<HWND> hs;
+    hs.swap(hidden_);
+    for (HWND h : hs)
+        if (IsWindow(h) && !IsWindowVisible(h)) {
+            DisableTransitions(h);
+            ShowWindow(h, SW_SHOWNA);
+        }
+}
+
+// Makes <target> the window on screen for group <g>: it takes the place of the current one,
+// which is then hidden.
+void Manager::SwitchShown(GroupInfo& g, HWND target) {
+    int gid = g.id;
+    HWND prev = g.shown;
+    if (prev && prev != target && IsWindow(prev)) Snapshot(g);
+    if (!g.hasPlace && IsWindowVisible(target) && !IsIconic(target)) {
+        g.shown = target;
+        Snapshot(g);
+    }
+    if (!IsWindowVisible(target) || IsIconic(target) || !AtPlace(target, g)) PlaceAndShow(target, g);
+    GroupInfo* gg = FindGroup(gid);
+    if (!gg) return;
+    gg->shown = target;
+    if (prev && prev != target && IsWindow(prev) && GroupOf(prev) == gid) HideWindow(prev);
+}
+
+void Manager::AssignGroups(std::vector<TabInfo>& tabs) {
+    int def = 0;  // new windows join the window that was active before them
+    for (const TabInfo& t : tabs)
+        if (t.hwnd == lastActive_ && t.group && FindGroup(t.group)) def = t.group;
+    for (TabInfo& t : tabs) {
+        if (t.group && FindGroup(t.group)) continue;
+        int gid = 0;
+        for (const auto& c : createdIn_)
+            if (c.first == t.hwnd) gid = c.second;
+        if (!gid || !FindGroup(gid)) gid = def;
+        if (!gid || !FindGroup(gid)) gid = groups_.empty() ? NewGroup() : groups_.front().id;
+        t.group = gid;
+        if (!def) def = gid;
+    }
+    groups_.erase(std::remove_if(groups_.begin(), groups_.end(),
+                                 [&tabs](const GroupInfo& g) {
+                                     for (const TabInfo& t : tabs)
+                                         if (t.group == g.id) return false;
+                                     return true;
+                                 }),
+                  groups_.end());
+}
+
+void Manager::Reconcile(HWND active, DWORD now) {
+    // 1. The active workbook window is the one on screen for its group.
+    if (active && IndexOf(active) >= 0) {
+        int gid = GroupOf(active);
+        GroupInfo* g = FindGroup(gid);
+        if (g && (g->shown != active || !IsWindowVisible(active))) {
+            bool fresh = IsRecent(active, now);
+            SwitchShown(*g, active);
+            g = FindGroup(gid);
+            if (g && fresh) {  // Excel may still move a window it has just opened
+                g->settleHwnd = active;
+                g->settleUntil = now + kSettleMs;
+                g->settleTries = 0;
+            }
+        }
+    }
+    // 2. Every group shows exactly one window, at the group's place.
+    for (size_t gi = 0; gi < groups_.size(); ++gi) {
+        int gid = groups_[gi].id;
+        std::vector<HWND> members = Members(gid);
+        if (members.empty()) continue;
+        GroupInfo* g = &groups_[gi];
+        if (!g->shown || !IsWindow(g->shown) || GroupOf(g->shown) != gid) {
+            HWND pick = nullptr;
+            for (HWND m : members)
+                if (IsWindowVisible(m)) { pick = m; break; }
+            if (!pick) {
+                pick = members.front();
+                ShowNoActivate(pick, *g);
+                g = FindGroup(gid);
+                if (!g) continue;
+            }
+            g->shown = pick;
+        }
+        bool settling = g->settleHwnd && g->settleHwnd == g->shown && (LONG)(now - g->settleUntil) < 0;
+        if (settling) {
+            if (g->hasPlace && GetActiveWindow() == g->shown && IsWindowVisible(g->shown) && !AtPlace(g->shown, *g) &&
+                g->settleTries < 1) {
+                ++g->settleTries;
+                PlaceAndShow(g->shown, *g);
+                g = FindGroup(gid);
+                if (!g) continue;
+            }
+        } else {
+            g->settleHwnd = nullptr;
+            Snapshot(*g);
+        }
+        HWND shown = g->shown;
+        for (HWND m : members) {
+            if (m == shown || !IsWindowVisible(m) || IsRecent(m, now)) continue;
+            if (std::find(unmanaged_.begin(), unmanaged_.end(), m) != unmanaged_.end()) continue;
+            if (std::find(hidden_.begin(), hidden_.end(), m) != hidden_.end()) {
+                // We hid it before and something showed it again. If Excel keeps doing that,
+                // stop fighting over this window.
+                auto it = std::find_if(hideLog_.begin(), hideLog_.end(),
+                                       [m](const std::pair<HWND, std::vector<DWORD>>& e) { return e.first == m; });
+                if (it == hideLog_.end()) {
+                    hideLog_.push_back({ m, {} });
+                    it = hideLog_.end() - 1;
+                }
+                std::vector<DWORD>& times = it->second;
+                times.erase(std::remove_if(times.begin(), times.end(), [now](DWORD t) { return now - t > 30000; }),
+                            times.end());
+                times.push_back(now);
+                if (times.size() > 3) {
+                    Log(L"Excel keeps showing window %p again; leaving it visible", m);
+                    unmanaged_.push_back(m);
+                    hidden_.erase(std::remove(hidden_.begin(), hidden_.end(), m), hidden_.end());
+                    continue;
+                }
+            }
+            HideWindow(m);
+        }
+    }
+}
+
+// Excel activated a workbook window by itself (Ctrl+Tab, View > Switch Windows, after a close,
+// a macro, ...). Bring that window on screen in place of its group's current one.
+void Manager::ShowActive(HWND h) {
+    if (!Grouping() || !IsWindow(h) || GetActiveWindow() != h || !app_.GetBool(L"Visible", true)) return;
+    int gid = GroupOf(h);
+    GroupInfo* g = FindGroup(gid);
+    if (!g) {
+        ScheduleSync(0);
+        return;
+    }
+    if (g->shown != h || !IsWindowVisible(h)) SwitchShown(*g, h);
+    lastActive_ = h;
+}
+
+void Manager::SplitTab(HWND t) {
+    if (!Grouping()) return;
+    int src = GroupOf(t);
+    GroupInfo* gs = FindGroup(src);
+    if (!gs || GroupSize(src) < 2) return;
+    Snapshot(*gs);
+    GroupInfo ref = *gs;
+    HWND next = gs->shown == t ? Neighbor(src, t) : nullptr;
+    int gid = NewGroup();  // may move groups_ in memory: look groups up again below
+    SetGroup(t, gid, false);
+    if (next) {
+        if (GroupInfo* g = FindGroup(src)) {  // the old window now shows the neighbouring tab
+            g->shown = next;
+            PlaceAndShow(next, *g);
+        }
+    }
+    // The new window gets the size of the old one, moved a little so both can be seen.
+    HMONITOR mon = ref.hasPlace ? MonitorFromRect(&ref.rect, MONITOR_DEFAULTTONEAREST)
+                                : MonitorFromWindow(t, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(mon, &mi);
+    RECT work = mi.rcWork;
+    RECT r;
+    if (ref.hasPlace && !ref.maximized) {
+        r = ref.rect;
+    } else {
+        int w = work.right - work.left, h = work.bottom - work.top;
+        r = { work.left + w / 8, work.top + h / 10, work.right - w / 8, work.bottom - h / 10 };
+    }
+    int off = Scale(40, DpiForWindow(t));
+    OffsetRect(&r, off, off);
+    if (r.right > work.right) OffsetRect(&r, work.right - r.right, 0);
+    if (r.bottom > work.bottom) OffsetRect(&r, 0, work.bottom - r.bottom);
+    if (r.left < work.left) OffsetRect(&r, work.left - r.left, 0);
+    if (r.top < work.top) OffsetRect(&r, 0, work.top - r.top);
+    GroupInfo* gn = FindGroup(gid);
+    if (!gn) return;
+    gn->place.length = sizeof(WINDOWPLACEMENT);
+    if (!GetWindowPlacement(t, &gn->place)) gn->place = ref.place;
+    gn->rect = r;
+    gn->maximized = false;
+    gn->hasPlace = true;
+    gn->shown = t;
+    PlaceAndShow(t, *gn);
+    if ((gn = FindGroup(gid))) Snapshot(*gn);
+    ActivateViaExcel(t);
+    lastActive_ = t;
+    InvalidateStrips(true);
+    ScheduleSync(30);
+}
+
+void Manager::MoveTabToGroup(HWND t, int dst) {
+    if (!Grouping()) return;
+    int src = GroupOf(t);
+    if (!src || src == dst || !FindGroup(dst) || !FindGroup(src)) return;
+    GroupInfo* gs = FindGroup(src);
+    Snapshot(*gs);
+    HWND next = gs->shown == t ? Neighbor(src, t) : nullptr;
+    SetGroup(t, dst, true);
+    if (next) {
+        if (GroupInfo* g = FindGroup(src)) {  // the old window keeps showing a tab
+            g->shown = next;
+            ShowNoActivate(next, *g);
+        }
+    }
+    if (GroupInfo* gd = FindGroup(dst)) {
+        Snapshot(*gd);
+        SwitchShown(*gd, t);
+    }
+    ActivateViaExcel(t);
+    lastActive_ = t;
+    InvalidateStrips(true);
+    ScheduleSync(30);  // a window that lost its last tab disappears at the next sync
+}
+
+void Manager::MergeAll(HWND into) {
+    if (!Grouping()) return;
+    int dst = GroupOf(into);
+    GroupInfo* gd = FindGroup(dst);
+    if (!gd) return;
+    Snapshot(*gd);
+    HWND keep = (gd->shown && IsWindow(gd->shown)) ? gd->shown : into;
+    for (TabInfo& t : tabs_) t.group = dst;
+    groups_.erase(std::remove_if(groups_.begin(), groups_.end(), [dst](const GroupInfo& g) { return g.id != dst; }),
+                  groups_.end());
+    if ((gd = FindGroup(dst))) gd->shown = keep;
+    for (const TabInfo& t : tabs_)
+        if (t.hwnd != keep) HideWindow(t.hwnd);
+    if (GetActiveWindow() != keep) ActivateViaExcel(keep);
+    InvalidateStrips(true);
+    ScheduleSync(30);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hooks
+
+void Manager::OnFrameActivated(HWND frame) {
+    if (running_ && Grouping()) PostCmd(CMD_ACTIVATED, frame, frame);
+}
+
+// The user started moving, sizing, maximising or restoring a window: never undo that.
+void Manager::OnFrameUserMove(HWND frame) {
+    for (GroupInfo& g : groups_)
+        if (g.settleHwnd == frame) g.settleHwnd = nullptr;
+}
+
+void Manager::OnFrameMoved(HWND frame) {
+    if (!running_ || !Grouping() || placing_) return;
+    DWORD now = GetTickCount();
+    for (const GroupInfo& g : groups_)
+        if (g.settleHwnd == frame && (LONG)(now - g.settleUntil) < 0) {
+            ScheduleSync(0);
+            return;
+        }
+}
+
+// A workbook window is being destroyed (closed). If it was the one on screen for its group,
+// show the neighbouring tab right away, so the window does not seem to vanish.
+void Manager::OnFrameDestroying(HWND frame) {
+    hidden_.erase(std::remove(hidden_.begin(), hidden_.end(), frame), hidden_.end());
+    if (!running_ || !Grouping()) return;
+    int gid = GroupOf(frame);
+    GroupInfo* g = FindGroup(gid);
+    if (!g || g->shown != frame) return;
+    Snapshot(*g);
+    HWND next = Neighbor(gid, frame);
+    g->shown = next;
+    if (next) ShowNoActivate(next, *g);
+    ScheduleSync(30);
+}
+
+void Manager::OnFrameCreating(HWND frame, CREATESTRUCTW* cs) {
+    if (!running_ || !Grouping() || !cs) return;
+    int gid = (lastActive_ && IsWindow(lastActive_)) ? GroupOf(lastActive_) : 0;
+    GroupInfo* g = gid ? FindGroup(gid) : nullptr;
+    if (!g) return;
+    createdIn_.push_back({ frame, gid });
+    RECT r;
+    if (g->shown && IsWindow(g->shown) && IsWindowVisible(g->shown) && !IsIconic(g->shown)) {
+        if (IsZoomed(g->shown)) {
+            MONITORINFO mi = {};
+            mi.cbSize = sizeof(mi);
+            if (!GetMonitorInfoW(MonitorFromWindow(g->shown, MONITOR_DEFAULTTONEAREST), &mi)) return;
+            r = mi.rcWork;
+        } else {
+            GetWindowRect(g->shown, &r);
+        }
+    } else if (g->hasPlace) {
+        r = g->rect;
+    } else {
+        return;
+    }
+    cs->x = r.left;
+    cs->y = r.top;
+    cs->cx = r.right - r.left;
+    cs->cy = r.bottom - r.top;
+}
+
+bool Manager::OnHotkey(HWND root, bool next) {
+    if (!running_ || !g_settings.showTabs || IndexOf(root) < 0) return false;
+    PostCmd(next ? CMD_NEXT_TAB : CMD_PREV_TAB, root, root);
+    return true;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -490,13 +1058,17 @@ void Manager::SetOption(int cmd, bool v) {
     default: return;
     }
     g_settings.Save();
+    if (!Grouping()) {  // every workbook window becomes a normal, independent window again
+        ShowAllHidden();
+        groups_.clear();
+        for (TabInfo& t : tabs_) t.group = 0;
+    }
     if (cmd == CMD_SHOW_TABS) {
         if (!v) DetachAll();
         else if (running_) UpdateHosts();
-        ScheduleSync(0);
-    } else {
-        InvalidateStrips(true);
     }
+    InvalidateStrips(true);
+    ScheduleSync(0);
     RibbonInvalidate();
 }
 
@@ -513,9 +1085,9 @@ bool Manager::GetOption(int cmd) const {
 // ---------------------------------------------------------------------------------------------
 // Commands
 
-void Manager::PostCmd(int cmd, HWND target, HWND from) {
+void Manager::PostCmd(int cmd, HWND target, HWND from, int arg) {
     if (!running_ || !msgWnd_ || cmd == CMD_NONE) return;
-    pending_.push_back({ cmd, target, from });
+    pending_.push_back({ cmd, target, from, arg });
     PostMessageW(msgWnd_, WM_WT_RUNCMDS, 0, 0);
 }
 
@@ -541,46 +1113,12 @@ Disp Manager::FindWindowObj(HWND frame) {
     return Disp();
 }
 
-void Manager::AlignWindow(HWND target, HWND ref) {
-    if (!IsWindow(target) || !IsWindow(ref) || target == ref || IsIconic(ref)) return;
-    WINDOWPLACEMENT pr = {};
-    pr.length = sizeof(pr);
-    if (!GetWindowPlacement(ref, &pr)) return;
-    HMONITOR refMon = MonitorFromWindow(ref, MONITOR_DEFAULTTONEAREST);
-    if (IsZoomed(ref)) {
-        if (IsZoomed(target) && MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST) == refMon) return;
-        WINDOWPLACEMENT p = pr;
-        p.length = sizeof(p);
-        p.flags = 0;
-        p.showCmd = SW_SHOWMAXIMIZED;
-        SetWindowPlacement(target, &p);
-        if (MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST) != refMon) {
-            // The restore position of the reference window is on another monitor; maximise the
-            // target on the reference window's monitor explicitly.
-            MONITORINFO mi = {};
-            mi.cbSize = sizeof(mi);
-            if (GetMonitorInfoW(refMon, &mi)) {
-                ShowWindow(target, SW_SHOWNOACTIVATE);
-                SetWindowPos(target, nullptr, mi.rcWork.left, mi.rcWork.top, mi.rcWork.right - mi.rcWork.left,
-                             mi.rcWork.bottom - mi.rcWork.top, SWP_NOZORDER | SWP_NOACTIVATE);
-                ShowWindow(target, SW_MAXIMIZE);
-            }
-        }
-    } else {
-        RECT rr;
-        GetWindowRect(ref, &rr);
-        if (IsZoomed(target) || IsIconic(target)) {
-            WINDOWPLACEMENT p = pr;
-            p.length = sizeof(p);
-            p.flags = 0;
-            p.showCmd = SW_SHOWNOACTIVATE;
-            SetWindowPlacement(target, &p);
-        }
-        RECT rt;
-        GetWindowRect(target, &rt);
-        if (!EqualRect(&rt, &rr))
-            SetWindowPos(target, nullptr, rr.left, rr.top, rr.right - rr.left, rr.bottom - rr.top,
-                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+void Manager::ActivateViaExcel(HWND target) {
+    Disp w = FindWindowObj(target);
+    HRESULT hr = w ? w.Call(L"Activate") : E_FAIL;
+    if (FAILED(hr)) {
+        LogV(L"Window.Activate failed (0x%08lX); activating the window directly", (unsigned long)hr);
+        SetForegroundWindow(target);
     }
 }
 
@@ -589,15 +1127,17 @@ void Manager::SwitchTo(HWND target, HWND from) {
         ScheduleSync(0);
         return;
     }
-    if (target == from) return;
-    if (g_settings.alignWindows && from && IsWindow(from) && !IsIconic(from)) AlignWindow(target, from);
-    else if (IsIconic(target)) ShowWindow(target, SW_RESTORE);
-    Disp w = FindWindowObj(target);
-    HRESULT hr = w ? w.Call(L"Activate") : E_FAIL;
-    if (FAILED(hr)) {
-        LogV(L"Window.Activate failed (0x%08lX); activating the window directly", (unsigned long)hr);
-        SetForegroundWindow(target);
+    if (target == from && IsWindowVisible(target) && !IsIconic(target)) return;
+    if (ExcelBusy()) {  // e.g. a cell is being edited: finish that first (Enter / Esc)
+        MessageBeep(MB_OK);
+        return;
     }
+    if (Grouping()) {
+        if (GroupInfo* g = FindGroup(GroupOf(target))) SwitchShown(*g, target);
+    } else if (IsIconic(target)) {
+        ShowWindow(target, SW_RESTORE);
+    }
+    ActivateViaExcel(target);
     lastActive_ = target;
     ScheduleSync(20);
 }
@@ -644,10 +1184,10 @@ void Manager::SaveWorkbook(HWND target, HWND from) {
 void Manager::ShowAbout(HWND owner) {
     std::wstring msg = std::wstring(WT_NAME) + L" " + WT_VERSION + (sizeof(void*) == 8 ? L" (64-bit)" : L" (32-bit)") +
                        L"\n\nShows every open workbook as a tab above the grid.\n\n"
-                       L"\x2022 Click a tab to switch workbooks.\n"
+                       L"\x2022 Click a tab to switch workbooks (Ctrl+Alt+Left / Right from the keyboard).\n"
                        L"\x2022 Middle-click or press x to close a tab.\n"
                        L"\x2022 Drag tabs to reorder them.\n"
-                       L"\x2022 Right-click a tab for more commands and options.\n"
+                       L"\x2022 Right-click a tab: Move to New Window, Move to Window, Merge All Windows, ...\n"
                        L"\x2022 Double-click the empty part of the bar for a new workbook.\n"
                        L"\x2022 Turn the bar on or off on the View tab (Workbook Tabs group).\n\n"
                        L"Log file:\n" +
@@ -660,19 +1200,32 @@ void Manager::Execute(const PendingCmd& c) {
     case CMD_ACTIVATE:
         SwitchTo(c.target, c.from);
         break;
+    case CMD_ACTIVATED:
+        ShowActive(c.target);
+        break;
+    case CMD_PREV_TAB:
+    case CMD_NEXT_TAB: {
+        std::vector<HWND> list;
+        StripTabs(c.from, list);
+        int n = (int)list.size();
+        int i = (int)(std::find(list.begin(), list.end(), c.from) - list.begin());
+        if (n > 1 && i < n) SwitchTo(list[(i + (c.cmd == CMD_NEXT_TAB ? 1 : n - 1)) % n], c.from);
+        break;
+    }
     case CMD_CLOSE:
         CloseWindow(c.target);
         break;
     case CMD_CLOSE_OTHERS:
     case CMD_CLOSE_RIGHT:
     case CMD_CLOSE_ALL: {
-        int idx = IndexOf(c.target);
+        std::vector<HWND> list;  // the tabs of the window the command came from
+        StripTabs(c.from ? c.from : c.target, list);
+        int idx = (int)(std::find(list.begin(), list.end(), c.target) - list.begin());
         std::vector<HWND> victims;
-        for (size_t i = 0; i < tabs_.size(); ++i) {
-            HWND h = tabs_[i].hwnd;
-            if (c.cmd == CMD_CLOSE_OTHERS && h == c.target) continue;
-            if (c.cmd == CMD_CLOSE_RIGHT && (idx < 0 || (int)i <= idx)) continue;
-            victims.push_back(h);
+        for (int i = 0; i < (int)list.size(); ++i) {
+            if (c.cmd == CMD_CLOSE_OTHERS && list[i] == c.target) continue;
+            if (c.cmd == CMD_CLOSE_RIGHT && i <= idx) continue;
+            victims.push_back(list[i]);
         }
         for (HWND h : victims) {
             if (!running_) break;
@@ -715,6 +1268,15 @@ void Manager::Execute(const PendingCmd& c) {
         if (FAILED(hr)) Log(L"Workbooks.Add failed (0x%08lX)", (unsigned long)hr);
         break;
     }
+    case CMD_GROUP_NEW:
+        SplitTab(c.target);
+        break;
+    case CMD_GROUP_MOVE:
+        MoveTabToGroup(c.target, c.arg);
+        break;
+    case CMD_GROUP_MERGE:
+        MergeAll(c.from);
+        break;
     case CMD_OPT_ALIGN:
     case CMD_OPT_CLOSEBTN:
     case CMD_OPT_DBLCLICK:
@@ -736,9 +1298,6 @@ void Manager::Execute(const PendingCmd& c) {
         break;
     case CMD_ABOUT:
         ShowAbout(c.from);
-        break;
-    case CMD_MINIMIZE_GROUP:
-        MinimizeGroup(c.target);
         break;
     default:
         break;

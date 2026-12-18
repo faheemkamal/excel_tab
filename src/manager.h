@@ -1,4 +1,4 @@
-// Tab model + Excel synchronisation + per-window hosts.
+// Tab model + Excel synchronisation + tab groups + per-window hosts.
 #pragma once
 #include "common.h"
 #include "disp.h"
@@ -10,9 +10,10 @@ struct TabInfo {
     std::wstring path;          // Workbook.Path ("" = never saved)
     bool saved = true;          // Workbook.Saved
     bool readOnly = false;      // Workbook.ReadOnly
+    int group = 0;              // tab group = one on-screen window (single-window mode)
     bool operator==(const TabInfo& o) const {
-        return hwnd == o.hwnd && saved == o.saved && readOnly == o.readOnly && caption == o.caption &&
-               fullName == o.fullName && path == o.path;
+        return hwnd == o.hwnd && saved == o.saved && readOnly == o.readOnly && group == o.group &&
+               caption == o.caption && fullName == o.fullName && path == o.path;
     }
     bool operator!=(const TabInfo& o) const { return !(*this == o); }
 };
@@ -29,6 +30,11 @@ enum Cmd : int {
     CMD_COPY_PATH,
     CMD_OPEN_FOLDER,
     CMD_NEW,
+    CMD_GROUP_NEW,     // move the tab into a new window of its own
+    CMD_GROUP_MOVE,    // move the tab into the window of group <arg>
+    CMD_GROUP_MERGE,   // move every tab into this window
+    CMD_PREV_TAB,      // Ctrl+Alt+Left
+    CMD_NEXT_TAB,      // Ctrl+Alt+Right
     CMD_OPT_ALIGN,
     CMD_OPT_CLOSEBTN,
     CMD_OPT_DBLCLICK,
@@ -38,7 +44,7 @@ enum Cmd : int {
     CMD_HIDE_TABS,
     CMD_SHOW_TABS,
     CMD_ABOUT,
-    CMD_MINIMIZE_GROUP,  // internal: a workbook window was minimised in single-window mode
+    CMD_ACTIVATED,     // internal: Excel activated a workbook window by itself (Ctrl+Tab, closing, ...)
 };
 
 // One Host per Excel top-level window (XLMAIN). It subclasses the XLDESK child (the area that
@@ -85,7 +91,7 @@ class EventSink;
 class Manager {
 public:
     bool Start(IDispatch* app);
-    void Stop();
+    void Stop(bool restoreWindows = true);  // false while Excel itself is exiting
     bool Running() const { return running_; }
 
     void OnStartupComplete();
@@ -94,8 +100,8 @@ public:
 
     // Commands are queued and executed from the manager's own message window, so the
     // window that asked for them (a strip, which Excel may destroy) is never on the stack.
-    void PostCmd(int cmd, HWND target, HWND from);
-    void MoveTab(int from, int to);
+    void PostCmd(int cmd, HWND target, HWND from, int arg = 0);
+    void MoveTabBefore(HWND moving, HWND before);  // before == nullptr: end of its window
 
     void SetOption(int cmd, bool value);
     bool GetOption(int cmd) const;
@@ -106,54 +112,112 @@ public:
     bool Dark() const { return dark_; }
     int ExcelMajor() const { return excelMajor_; }
 
+    // Tab groups (single-window mode): every group is one window on screen; the other
+    // workbook windows of the group are hidden and take its place when their tab is clicked.
+    bool Grouping() const { return g_settings.showTabs && g_settings.alignWindows; }
+    void StripTabs(HWND frame, std::vector<HWND>& out) const;  // tabs shown in this window
+    int GroupOf(HWND h) const;
+    int GroupSize(int id) const;
+    struct GroupLabel { int id; std::wstring label; };
+    void OtherGroups(HWND frame, std::vector<GroupLabel>& out) const;
+
     void InvalidateStrips(bool relayout);
     void OnStripDestroyed(HWND strip);
     void OnHostDead();
-    void OnFrameMinimized(HWND frame);
+
+    // Hooks (host.cpp / manager.cpp)
+    void OnFrameActivated(HWND frame);
+    void OnFrameMoved(HWND frame);
+    void OnFrameUserMove(HWND frame);
+    void OnFrameDestroying(HWND frame);
+    void OnFrameCreating(HWND frame, CREATESTRUCTW* cs);
+    bool OnHotkey(HWND root, bool next);
 
 private:
-    struct PendingCmd { int cmd; HWND target; HWND from; };
-    struct PendingAlign { HWND hwnd; HWND ref; DWORD when; };
+    struct PendingCmd { int cmd; HWND target; HWND from; int arg; };
+    struct GroupInfo {
+        int id = 0;
+        HWND shown = nullptr;          // the window currently on screen for this group
+        WINDOWPLACEMENT place = {};    // where that window is (last known, not minimised)
+        RECT rect = {};
+        bool maximized = false;
+        bool hasPlace = false;
+        HWND settleHwnd = nullptr;     // a new window Excel may still move: keep it in place
+        DWORD settleUntil = 0;
+        int settleTries = 0;
+    };
+    struct Recent { HWND hwnd; DWORD when; };
 
     static LRESULT CALLBACK MsgProc(HWND, UINT, WPARAM, LPARAM);
     void ShowAbout(HWND owner);
-    void MinimizeGroup(HWND minimized);
     void SyncNow();
     bool Enumerate(std::vector<TabInfo>& out);
     HWND ActiveHwnd();
+    bool ExcelBusy();
     void UpdateHosts();
     Host* FindHost(HWND frame) const;
     void DetachAll();
     void RunPending();
     void Execute(const PendingCmd& c);
     Disp FindWindowObj(HWND frame);
+    void ActivateViaExcel(HWND target);
     void SwitchTo(HWND target, HWND from);
-    void AlignWindow(HWND target, HWND ref);
     bool CloseWindow(HWND target);
     void SaveWorkbook(HWND target, HWND from);
     void CheckTheme();
+
+    // groups
+    void AssignGroups(std::vector<TabInfo>& tabs);
+    void Reconcile(HWND active, DWORD now);
+    GroupInfo* FindGroup(int id);
+    int NewGroup();
+    std::vector<HWND> Members(int id) const;
+    HWND Neighbor(int id, HWND leaving) const;
+    void SetGroup(HWND h, int id, bool toEnd);
+    void Snapshot(GroupInfo& g);
+    bool AtPlace(HWND w, const GroupInfo& g) const;
+    void PlaceAndShow(HWND w, const GroupInfo& g);
+    void ShowNoActivate(HWND w, const GroupInfo& g);
+    void SwitchShown(GroupInfo& g, HWND target);
+    void HideWindow(HWND h);
+    void ShowAllHidden();
+    bool IsRecent(HWND h, DWORD now) const;
+    void ShowActive(HWND h);
+    void SplitTab(HWND t);
+    void MoveTabToGroup(HWND t, int dst);
+    void MergeAll(HWND into);
 
     Disp app_;
     IConnectionPoint* cp_ = nullptr;
     DWORD cookie_ = 0;
     EventSink* sink_ = nullptr;
     HWND msgWnd_ = nullptr;
+    HHOOK kbdHook_ = nullptr;
+    HHOOK cbtHook_ = nullptr;
     std::vector<TabInfo> tabs_;
     std::vector<Host*> hosts_;
     std::vector<PendingCmd> pending_;
-    std::vector<PendingAlign> pendingAlign_;
+    std::vector<GroupInfo> groups_;
+    std::vector<HWND> hidden_;                       // windows hidden by us
+    std::vector<Recent> recent_;                     // windows that appeared a moment ago
+    std::vector<std::pair<HWND, int>> createdIn_;    // new window -> group it was created for
     std::vector<std::pair<HWND, int>> attachFailures_;
+    std::vector<std::pair<HWND, std::vector<DWORD>>> hideLog_;  // to detect fighting with Excel
+    std::vector<HWND> unmanaged_;                    // windows we stopped hiding
+    int nextGroup_ = 1;
     int partialCount_ = 0;
     bool running_ = false;
     bool syncing_ = false;
     bool executing_ = false;
     bool syncTimer_ = false;
-    bool groupMinimizing_ = false;
+    bool synced_ = false;  // first enumeration done (windows found later are "new")
+    bool placing_ = false;
     DWORD syncDue_ = 0;
     HWND lastActive_ = nullptr;
     bool dark_ = false;
     int excelMajor_ = 0;
     bool loggedHwndFailure_ = false;
+    bool loggedHiddenVisible_ = false;
 };
 
 extern Manager g_mgr;
@@ -170,3 +234,5 @@ void Strip_Invalidate(HWND strip, bool relayout);
 #define WM_WT_TEST_TABRECT (WM_APP + 0x51)  // wParam=index, lParam=RECT* (client coords) -> 1 if ok
 #define WM_WT_TEST_CAPTION (WM_APP + 0x52)  // wParam=index, lParam=wchar_t[260] -> length
 #define WM_WT_TEST_FLAGS   (WM_APP + 0x53)  // wParam=index -> bit0 active, bit1 unsaved, bit2 overflow
+#define WM_WT_TEST_CMD     (WM_APP + 0x54)  // wParam=MAKEWPARAM(cmd, tab index), lParam=arg: run a menu command
+#define WM_WT_TEST_GROUP   (WM_APP + 0x55)  // -> group id of this window (0 = none)

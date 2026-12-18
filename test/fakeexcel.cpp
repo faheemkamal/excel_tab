@@ -54,6 +54,10 @@ enum : DISPID {
 #define WM_WT_TEST_TABRECT (WM_APP + 0x51)
 #define WM_WT_TEST_CAPTION (WM_APP + 0x52)
 #define WM_WT_TEST_FLAGS (WM_APP + 0x53)
+#define WM_WT_TEST_CMD (WM_APP + 0x54)
+#define WM_WT_TEST_GROUP (WM_APP + 0x55)
+// add-in command ids used by the tests (src/manager.h)
+enum { CMD_GROUP_NEW = 11, CMD_GROUP_MOVE = 12, CMD_GROUP_MERGE = 13 };
 
 // ---- test bookkeeping ----
 static int g_pass = 0, g_fail = 0;
@@ -228,6 +232,9 @@ struct FakeApp : DispObj {
 static FakeApp* g_app = nullptr;
 static HINSTANCE g_inst = nullptr;
 static bool g_pessimistic = false, g_raiseDesk = false;
+static bool g_ready = true;           // Application.Ready (false = a cell is being edited)
+static bool g_moveNewWindows = false; // Excel moves a freshly opened window a moment later
+static bool g_appVisible = true;      // Application.Visible
 static int g_formulaH = 24;
 
 STDMETHODIMP ConnPoint::GetConnectionPointContainer(IConnectionPointContainer** pp) { *pp = &app->cpc; return S_OK; }
@@ -342,6 +349,16 @@ static LRESULT CALLBACK FrameProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 g_app->active = w;
                 Fire(XL_WindowActivate, { VDisp(w->wb), VDisp(w) });
             }
+        }
+        break;
+    case WM_TIMER:
+        if (wp == 77) {  // simulate Excel applying a stored window position shortly after opening
+            KillTimer(h, 77);
+            RECT r;
+            GetWindowRect(h, &r);
+            SetWindowPos(h, nullptr, r.left + 80, r.top + 60, r.right - r.left - 120, r.bottom - r.top - 90,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            return 0;
         }
         break;
     case WM_CLOSE: {
@@ -571,6 +588,8 @@ static void SetupApp() {
     FakeApp* a = g_app;
     a->Add(L"Version", [](WORD, DISPPARAMS*, VARIANT* r) { return RetStr(r, L"16.0"); });
     a->Add(L"Build", [](WORD, DISPPARAMS*, VARIANT* r) { return RetLong(r, 19328); });
+    a->Add(L"Ready", [](WORD, DISPPARAMS*, VARIANT* r) { return RetBool(r, g_ready); });
+    a->Add(L"Visible", [](WORD, DISPPARAMS*, VARIANT* r) { return RetBool(r, g_appVisible); });
     a->Add(L"Hwnd", [a](WORD, DISPPARAMS*, VARIANT* r) { return RetLong(r, a->active ? (long)(LONG_PTR)a->active->frame : 0); });
     a->Add(L"Workbooks", [a](WORD, DISPPARAMS*, VARIANT* r) { return RetDisp(r, &a->workbooksColl); });
     a->Add(L"Windows", [a](WORD, DISPPARAMS*, VARIANT* r) { return RetDisp(r, &a->windowsColl); });
@@ -588,6 +607,7 @@ static void SetupApp() {
         std::wstring name = L"Book" + std::to_wstring(++a->bookCounter);
         FakeWorkbook* wb = CreateFakeWorkbook(name, L"", 260, 180, 900, 620);  // Excel opens it elsewhere
         Fire(XL_NewWorkbook, { VDisp(wb) });
+        if (g_moveNewWindows) SetTimer(wb->windows[0]->frame, 77, 300, nullptr);
         return RetDisp(r, wb);
     });
     a->windowsColl.Add(L"Count", [a](WORD, DISPPARAMS*, VARIANT* r) { return RetLong(r, (long)a->AllWindows().size()); });
@@ -657,7 +677,7 @@ static void CheckLayout(FakeWindow* w, const char* label) {
     if (!strip) return;
     RECT dc = ScreenClient(w->desk), dw = ScreenWindow(w->desk), sr = ScreenWindow(strip);
     RECT gc = ScreenClient(w->grid);
-    Check(IsWindowVisible(strip) != FALSE, "%s: strip visible", label);
+    Check((GetWindowLongPtrW(strip, GWL_STYLE) & WS_VISIBLE) != 0, "%s: strip visible", label);
     Check(sr.bottom == dc.top && sr.left == dc.left && sr.right == dc.right && sr.top >= dw.top,
           "%s: strip covers the band above the grid (strip %ld,%ld-%ld,%ld desk client top %ld)", label, sr.left,
           sr.top, sr.right, sr.bottom, dc.top);
@@ -676,6 +696,10 @@ static void CheckNoStrips(const char* label) {
         if (dc.top != dw.top || gc.bottom != dc.bottom || gc.top != dc.top) restored = false;
     }
     Check(none, "%s: no tab strips remain", label);
+    int hiddenLeft = 0;
+    for (FakeWindow* w : g_app->AllWindows())
+        if (!IsWindowVisible(w->frame)) hiddenLeft++;
+    Check(hiddenLeft == 0, "%s: every workbook window is visible again (%d still hidden)", label, hiddenLeft);
     Check(restored, "%s: XLDESK and grid are back to their original size", label);
 }
 
@@ -735,12 +759,48 @@ static bool SameRect(HWND a, HWND b) {
     return EqualRect(&ra, &rb) != FALSE;
 }
 
+// ---- helpers for the single-window / tab-group tests ----
+static int VisibleFrames() {
+    int n = 0;
+    for (FakeWindow* w : g_app->AllWindows())
+        if (IsWindowVisible(w->frame)) n++;
+    return n;
+}
+static int GroupOfWin(FakeWindow* w) { HWND s = StripOf(w); return s ? (int)SendMessageW(s, WM_WT_TEST_GROUP, 0, 0) : 0; }
+static void RunCmd(HWND strip, int cmd, int tab, int arg) {
+    SendMessageW(strip, WM_WT_TEST_CMD, MAKEWPARAM(cmd, tab), arg);
+}
+static int ActiveTabIndex(HWND strip) {
+    for (int i = 0; i < TabCount(strip); i++)
+        if (TabFlags(strip, i) & 1) return i;
+    return -1;
+}
+static void SendHotkey(WORD vk) {  // Ctrl+Alt+<vk>, as real keyboard input
+    INPUT in[6] = {};
+    WORD keys[3] = { VK_CONTROL, VK_MENU, vk };
+    for (int i = 0; i < 3; i++) {
+        in[i].type = INPUT_KEYBOARD;
+        in[i].ki.wVk = keys[i];
+        if (keys[i] == VK_LEFT || keys[i] == VK_RIGHT) in[i].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+    }
+    for (int i = 0; i < 3; i++) {
+        in[3 + i] = in[2 - i];
+        in[3 + i].ki.dwFlags |= KEYEVENTF_KEYUP;
+    }
+    SendInput(6, in, sizeof(INPUT));
+}
+static FakeWindow* FindByName(const std::string& name) {
+    for (FakeWindow* w : g_app->AllWindows())
+        if (Narrow(w->wb->name) == name) return w;
+    return nullptr;
+}
+
 int main() {
     g_inst = GetModuleHandleW(nullptr);
     const char* cmd = GetCommandLineA();
     g_pessimistic = strstr(cmd, "--pessimistic") != nullptr;
     g_raiseDesk = strstr(cmd, "--raise-desk") != nullptr;
-    const char* tag = g_pessimistic ? "p_" : "";
+    const std::string tag = g_pessimistic ? "p_" : "";
     Note("mode: %s%s", g_pessimistic ? "pessimistic grid sizing" : "normal grid sizing", g_raiseDesk ? ", desk raised on layout" : "");
 
     OleInitialize(nullptr);
@@ -767,13 +827,11 @@ int main() {
         FILE* f = fopen("ribbon.xml", "wb");
         if (f) { std::string s = Narrow(xml); fwrite(s.data(), 1, s.size(), f); fclose(f); }
     }
-
     SAFEARRAY* custom = nullptr;
     hr = addin->OnConnection(g_app, ext_cm_Startup, nullptr, &custom);
     Check(SUCCEEDED(hr), "OnConnection");
     addin->OnStartupComplete(&custom);
     Check(g_app->sinks.size() == 1 && g_app->sinks[0], "add-in subscribed to AppEvents");
-
     IDispatch* addinDisp = nullptr;
     addin->QueryInterface(IID_IDispatch, reinterpret_cast<void**>(&addinDisp));
     DispObj ribbonUI;
@@ -783,27 +841,33 @@ int main() {
     Check(SUCCEEDED(hr), "ribbon onLoad callback (hr=0x%08lX)", (unsigned long)hr);
     Pump(700);
 
-    // ---- initial layout ----
+    // ---- initial state: three tabs, ONE window on screen ----
     FakeWindow* w1 = wb1->windows[0];
     FakeWindow* w2 = wb2->windows[0];
     FakeWindow* w3 = wb3->windows[0];
     for (FakeWindow* w : { w1, w2, w3 }) CheckLayout(w, "initial");
     HWND s3 = StripOf(w3);
     Check(TabCount(s3) == 3, "3 tabs in the strip (got %d)", TabCount(s3));
-    Check(Captions(s3) == "Budget 2026.xlsx | Sales Report Q4 - Final.xlsx | Book3",
-          "tabs in workbook order: %s", Captions(s3).c_str());
+    Check(Captions(s3) == "Budget 2026.xlsx | Sales Report Q4 - Final.xlsx | Book3", "tabs in workbook order: %s",
+          Captions(s3).c_str());
     Check((TabFlags(s3, 2) & 1) && !(TabFlags(s3, 0) & 1), "Book3's own tab is the active one in its window");
-    Check(Captions(StripOf(w1)) == Captions(s3), "every window shows the same tabs");
-    SaveShot(w3->frame, (std::string(tag) + "01_initial.bmp").c_str());
+    Check(VisibleFrames() == 1 && IsWindowVisible(w3->frame), "single-window mode: only Book3's window is on screen (%d visible)",
+          VisibleFrames());
+    Check(Captions(StripOf(w1)) == Captions(s3), "the hidden windows carry the same tabs");
+    SaveShot(w3->frame, (tag + "01_initial.bmp").c_str());
 
-    // ---- click a tab: switch workbook, single-window mode aligns the windows ----
+    // ---- click a tab: that workbook takes the window's place, the previous one is hidden ----
     Click(s3, Center(TabRect(s3, 0)));
     Pump(500);
     Check(g_app->active == w1, "clicking tab 1 activates 'Budget 2026.xlsx'");
-    Check(SameRect(w1->frame, w3->frame), "single-window mode: Budget's window took Book3's exact position");
+    Check(IsWindowVisible(w1->frame) && !IsWindowVisible(w3->frame) && VisibleFrames() == 1,
+          "Budget is on screen, Book3's window is hidden (%d visible)", VisibleFrames());
+    Check(SameRect(w1->frame, w3->frame), "Budget's window took exactly Book3's place");
     Check(GetForegroundWindow() == w1->frame, "Budget's window is in front");
     CheckLayout(w1, "after switch");
-    SaveShot(w1->frame, (std::string(tag) + "02_after_switch.bmp").c_str());
+    SaveShot(w1->frame, (tag + "02_after_switch.bmp").c_str());
+    RECT groupRect;
+    GetWindowRect(w1->frame, &groupRect);
 
     // ---- unsaved indicator ----
     wb2->saved = false;
@@ -812,10 +876,9 @@ int main() {
     HWND s1 = StripOf(w1);
     Check((TabFlags(s1, 1) & 2) != 0, "unsaved workbook shows the unsaved marker");
     Check((TabFlags(s1, 0) & 2) == 0, "saved workbook has no unsaved marker");
-    // hover over Book3 to show its close button in the screenshot
     POINT hov = Center(TabRect(s1, 2));
     SendMessageW(s1, WM_MOUSEMOVE, 0, MAKELPARAM(hov.x, hov.y));
-    SaveShot(w1->frame, (std::string(tag) + "03_unsaved_and_hover.bmp").c_str());
+    SaveShot(w1->frame, (tag + "03_unsaved_and_hover.bmp").c_str());
     SendMessageW(s1, WM_MOUSELEAVE, 0, 0);
 
     // ---- drag tab 1 to the end ----
@@ -824,71 +887,146 @@ int main() {
     Pump(300);
     Check(Captions(s1) == "Sales Report Q4 - Final.xlsx | Book3 | Budget 2026.xlsx", "drag reorders tabs: %s",
           Captions(s1).c_str());
-    Check(Captions(StripOf(w2)) == Captions(s1), "new order is shown in every window");
+    Check(Captions(StripOf(w2)) == Captions(s1), "the new order is in every window of the group");
 
-    // ---- middle-click closes a tab ----
+    // ---- middle-click closes a (hidden) workbook ----
     MiddleClick(s1, Center(TabRect(s1, 0)));
     Pump(600);
-    Check(!IsWindow(StripOf(w2)) && w2->frame == nullptr, "middle-click closed 'Sales Report'");
+    Check(w2->frame == nullptr, "middle-click closed 'Sales Report'");
     Check(TabCount(s1) == 2, "2 tabs left (got %d): %s", TabCount(s1), Captions(s1).c_str());
-    Check(g_app->active == w1, "the current workbook stays active");
+    Check(g_app->active == w1 && VisibleFrames() == 1, "the current workbook stays on screen alone");
 
-    // ---- double-click on empty space: new workbook, placed where the current window is ----
+    // ---- double-click on empty space: new workbook, created right in the window's place ----
     RECT sr;
     GetClientRect(s1, &sr);
     DoubleClick(s1, POINT{ sr.right - 40, sr.bottom / 2 });
     Pump(900);
     Check(g_app->adds == 1, "double-click on empty space created a workbook");
     FakeWindow* w4 = g_app->workbooks.back()->windows[0];
-    Check(w4 != w1 && w4 != w3 && g_app->active == w4, "the new workbook is active");
-    Check(SameRect(w4->frame, w1->frame), "single-window mode: new window opened in the same place");
+    Check(g_app->active == w4, "the new workbook is active");
+    Check(SameRect(w4->frame, w1->frame), "it opened in the same place");
+    Check(VisibleFrames() == 1 && IsWindowVisible(w4->frame), "and the previous workbook was hidden (%d visible)", VisibleFrames());
     HWND s4 = StripOf(w4);
-    Check(TabCount(s4) == 3 && Narrow(TabCaption(s4, 2)) == "Book4", "new tab appended at the end: %s",
-          Captions(s4).c_str());
+    Check(TabCount(s4) == 3 && Narrow(TabCaption(s4, 2)) == "Book4", "new tab appended at the end: %s", Captions(s4).c_str());
     CheckLayout(w4, "new workbook");
 
-    // ---- close button on the active tab ----
-    RECT t4 = TabRect(s4, 2);
-    POINT closePt = { t4.right - 6 - 8, (t4.top + t4.bottom) / 2 };
-    SendMessageW(s4, WM_MOUSEMOVE, 0, MAKELPARAM(closePt.x, closePt.y));
-    SaveShot(w4->frame, (std::string(tag) + "04_close_hover.bmp").c_str());
-    Click(s4, closePt);
+    // ---- Excel moves a freshly opened window a moment later: it is put back in place ----
+    g_moveNewWindows = true;
+    VARIANT nr;
+    VariantInit(&nr);
+    CallByName(&g_app->workbooksColl, L"Add", {}, &nr);
+    VariantClear(&nr);
+    Pump(1200);
+    g_moveNewWindows = false;
+    FakeWindow* w5 = g_app->workbooks.back()->windows[0];
+    Check(g_app->active == w5 && SameRect(w5->frame, w4->frame), "a window Excel moved right after opening is back in place");
+    Check(VisibleFrames() == 1, "still one window on screen (%d)", VisibleFrames());
+
+    // ---- close button on the active tab: the neighbouring tab appears in the same place ----
+    HWND s5 = StripOf(w5);
+    int ai = ActiveTabIndex(s5);
+    RECT t5 = TabRect(s5, ai);
+    POINT closePt = { t5.right - 6 - 8, (t5.top + t5.bottom) / 2 };
+    SendMessageW(s5, WM_MOUSEMOVE, 0, MAKELPARAM(closePt.x, closePt.y));
+    SaveShot(w5->frame, (tag + "04_close_hover.bmp").c_str());
+    Click(s5, closePt);
+    Pump(700);
+    Check(w5->frame == nullptr, "close button closed Book5");
+    FakeWindow* now = g_app->active;
+    RECT nowRect = {};
+    if (now) GetWindowRect(now->frame, &nowRect);
+    Check(now && IsWindowVisible(now->frame) && VisibleFrames() == 1 && EqualRect(&nowRect, &groupRect),
+          "another tab took its place in the same window (%d visible)", VisibleFrames());
+    for (FakeWindow* w : g_app->AllWindows())
+        Check(TabCount(StripOf(w)) == 3, "strip of %s shows 3 tabs", Narrow(w->wb->name).c_str());
+
+    // ---- keyboard: Ctrl+Alt+Right / Ctrl+Alt+Left ----
+    FakeWindow* kb = g_app->active;
+    HWND skb = StripOf(kb);
+    int ki = ActiveTabIndex(skb), kn = TabCount(skb);
+    std::string expectNext = Narrow(TabCaption(skb, (ki + 1) % kn));
+    SendHotkey(VK_RIGHT);
+    Pump(700);
+    Check(g_app->active && Narrow(g_app->active->wb->name) == expectNext,
+          "Ctrl+Alt+Right switches to the next tab (%s)", expectNext.c_str());
+    SendHotkey(VK_LEFT);
+    Pump(700);
+    Check(g_app->active == kb, "Ctrl+Alt+Left switches back");
+    Check(VisibleFrames() == 1, "one window on screen after keyboard switching (%d)", VisibleFrames());
+
+    // ---- while a cell is being edited, tabs do not switch ----
+    g_ready = false;
+    HWND sk = StripOf(g_app->active);
+    int other = ActiveTabIndex(sk) == 0 ? 1 : 0;
+    FakeWindow* stay = g_app->active;
+    Click(sk, Center(TabRect(sk, other)));
+    Pump(400);
+    Check(g_app->active == stay && VisibleFrames() == 1, "no switching while Excel is busy (cell edit mode)");
+    g_ready = true;
+
+    // ---- Excel activates a hidden workbook by itself (Ctrl+Tab, Switch Windows) ----
+    FakeWindow* hiddenW = nullptr;
+    for (FakeWindow* w : g_app->AllWindows())
+        if (!IsWindowVisible(w->frame)) hiddenW = w;
+    ActivateFake(hiddenW);
     Pump(600);
-    Check(w4->frame == nullptr, "close button closed Book4");
-    Check(g_app->workbooks.size() == 2, "2 workbooks remain");
-    for (FakeWindow* w : g_app->AllWindows()) Check(TabCount(StripOf(w)) == 2, "strip of %s shows 2 tabs", Narrow(w->wb->name).c_str());
+    RECT hr2;
+    GetWindowRect(hiddenW->frame, &hr2);
+    Check(IsWindowVisible(hiddenW->frame) && VisibleFrames() == 1 && EqualRect(&hr2, &groupRect),
+          "a workbook Excel activates by itself comes on screen in the same place");
+
+    // ---- something shows a hidden window again: it is hidden again ----
+    FakeWindow* reshow = nullptr;
+    for (FakeWindow* w : g_app->AllWindows())
+        if (!IsWindowVisible(w->frame)) reshow = w;
+    ShowWindow(reshow->frame, SW_SHOWNA);
+    Pump(1400);
+    Check(!IsWindowVisible(reshow->frame) && VisibleFrames() == 1, "a hidden window shown from outside is hidden again");
+
+    // ---- a macro hides Excel (Application.Visible = False): the add-in must not show windows ----
+    g_appVisible = false;
+    FakeWindow* shownBefore = g_app->active;
+    for (FakeWindow* w : g_app->AllWindows())
+        if (IsWindowVisible(w->frame)) ShowWindow(w->frame, SW_HIDE);
+    Pump(1400);
+    Check(VisibleFrames() == 0, "while Excel is hidden by a macro, no window is shown (%d visible)", VisibleFrames());
+    g_appVisible = true;
+    ShowWindow(shownBefore->frame, SW_SHOW);
+    Pump(1400);
+    Check(VisibleFrames() == 1 && IsWindowVisible(shownBefore->frame), "when Excel is visible again, one window (%d)",
+          VisibleFrames());
 
     // ---- many workbooks: tabs shrink, then overflow with an 'all tabs' button ----
-    for (int i = 0; i < 9; i++) {  // like pressing Ctrl+N nine times
-        VARIANT nr;
-        VariantInit(&nr);
-        CallByName(&g_app->workbooksColl, L"Add", {}, &nr);
-        VariantClear(&nr);
+    while (g_app->AllWindows().size() < 11) {  // like pressing Ctrl+N several times
+        VARIANT r;
+        VariantInit(&r);
+        CallByName(&g_app->workbooksColl, L"Add", {}, &r);
+        VariantClear(&r);
         Pump(250);
     }
     Pump(600);
     HWND sa = StripOf(g_app->active);
     Check(TabCount(sa) == 11, "11 tabs (got %d)", TabCount(sa));
     Check((TabFlags(sa, 0) & 4) != 0, "overflow button shown when tabs do not fit");
-    bool allAligned = true;
-    for (FakeWindow* w : g_app->AllWindows())
-        if (!SameRect(w->frame, g_app->active->frame)) allAligned = false;
-    Check(allAligned, "single-window mode: all 11 windows share one position");
-    int lastIdx = TabCount(sa) - 1;
-    RECT rl = TabRect(sa, lastIdx);
+    Check(VisibleFrames() == 1, "only one window on screen with 11 workbooks open (%d)", VisibleFrames());
+    RECT rl = TabRect(sa, ActiveTabIndex(sa));
     GetClientRect(sa, &sr);
-    Check(rl.right <= sr.right - 32 && rl.left >= 4, "active (last) tab scrolled into view (%ld-%ld of %ld)", rl.left,
-          rl.right, sr.right);
-    SaveShot(g_app->active->frame, (std::string(tag) + "05_overflow.bmp").c_str());
+    Check(rl.right <= sr.right - 32 && rl.left >= 4, "active tab scrolled into view (%ld-%ld of %ld)", rl.left, rl.right, sr.right);
+    SaveShot(g_app->active->frame, (tag + "05_overflow.bmp").c_str());
 
     // ---- resize, maximise, formula bar height change: strip follows ----
-    FakeWindow* wa = g_app->active;
-    ShowWindow(wa->frame, SW_RESTORE);
+    FakeWindow* wa = g_app->active;  // opened a moment ago: user changes must win over keeping it in place
+    SendMessageW(wa->frame, WM_ENTERSIZEMOVE, 0, 0);  // like dragging the border with the mouse
     SetWindowPos(wa->frame, nullptr, 20, 20, 1300, 820, SWP_NOZORDER);
+    SendMessageW(wa->frame, WM_EXITSIZEMOVE, 0, 0);
     Pump(300);
     CheckLayout(wa, "resized");
-    ShowWindow(wa->frame, SW_MAXIMIZE);
+    RECT ur;
+    GetWindowRect(wa->frame, &ur);
+    Check(ur.left == 20 && ur.top == 20 && ur.right - ur.left == 1300, "the user's resize of a just-opened window is kept");
+    SendMessageW(wa->frame, WM_SYSCOMMAND, SC_MAXIMIZE, 0);  // like clicking the maximise button
     Pump(300);
+    Check(IsZoomed(wa->frame) != FALSE, "the user's maximise is kept");
     CheckLayout(wa, "maximized");
     g_formulaH = 64;
     LayoutFrame(wa->frame);
@@ -896,46 +1034,96 @@ int main() {
     CheckLayout(wa, "taller formula bar");
     g_formulaH = 24;
     LayoutFrame(wa->frame);
-    ShowWindow(wa->frame, SW_RESTORE);
     Pump(300);
-    CheckLayout(wa, "restored");
 
-    // ---- switching from a maximised window maximises the target too ----
-    ShowWindow(wa->frame, SW_MAXIMIZE);
-    Pump(200);
+    // ---- switching from a maximised window: the next workbook is maximised in its place ----
     HWND sm = StripOf(wa);
-    Click(sm, Center(TabRect(sm, 0)));
+    Click(sm, Center(TabRect(sm, ActiveTabIndex(sm) == 0 ? 1 : 0)));
     Pump(500);
     FakeWindow* first = g_app->active;
-    Check(first != wa && IsZoomed(first->frame), "target window is maximised when switching from a maximised one");
+    Check(first != wa && IsZoomed(first->frame) && !IsWindowVisible(wa->frame) && VisibleFrames() == 1,
+          "switching from a maximised window shows the next workbook maximised in its place");
     CheckLayout(first, "switched while maximized");
     ShowWindow(first->frame, SW_RESTORE);
-    Pump(200);
+    Pump(300);
 
-    // ---- single-window mode: minimising the front window minimises the stacked ones too ----
+    // ---- minimise: nothing else pops up; restoring and switching works ----
     FakeWindow* front = g_app->active;
     ShowWindow(front->frame, SW_MINIMIZE);
-    Pump(700);
-    int stillUp = 0;
+    Pump(600);
+    int others = 0;
     for (FakeWindow* w : g_app->AllWindows())
-        if (!IsIconic(w->frame)) stillUp++;
-    Check(stillUp == 0, "minimising the front window minimised all stacked workbook windows (%d still open)", stillUp);
+        if (w != front && IsWindowVisible(w->frame)) others++;
+    Check(others == 0, "minimising the window does not uncover another workbook (%d visible)", others);
     ShowWindow(front->frame, SW_RESTORE);
     ActivateFake(front);
     Pump(300);
     HWND sf = StripOf(front);
-    int otherTab = (TabFlags(sf, 0) & 1) ? 1 : 0;
-    Click(sf, Center(TabRect(sf, otherTab)));
+    Click(sf, Center(TabRect(sf, ActiveTabIndex(sf) == 0 ? 1 : 0)));
     Pump(600);
-    Check(g_app->active != front && !IsIconic(g_app->active->frame) && SameRect(g_app->active->frame, front->frame),
-          "switching to a minimised workbook restores it in place");
-    CheckLayout(g_app->active, "restored from minimised");
-    FakeWindow* keepActive = g_app->active;
-    for (FakeWindow* w : g_app->AllWindows())
-        if (IsIconic(w->frame)) ShowWindow(w->frame, SW_SHOWNOACTIVATE);
-    ActivateFake(keepActive);
-    Pump(500);
-    for (FakeWindow* w : g_app->AllWindows()) CheckLayout(w, "all restored");
+    {
+        RECT a = {}, b = {};
+        GetWindowRect(g_app->active->frame, &a);
+        GetWindowRect(front->frame, &b);
+        Check(g_app->active != front && IsWindowVisible(g_app->active->frame) && !IsIconic(g_app->active->frame) &&
+                  EqualRect(&a, &b) && VisibleFrames() == 1,
+              "after restoring, switching tabs still swaps the workbook in place (active %ld,%ld-%ld,%ld zoomed=%d, "
+              "front %ld,%ld-%ld,%ld zoomed=%d, %d visible, same=%d)",
+              a.left, a.top, a.right, a.bottom, (int)IsZoomed(g_app->active->frame), b.left, b.top, b.right, b.bottom,
+              (int)IsZoomed(front->frame), VisibleFrames(), (int)(g_app->active == front));
+    }
+
+    // ---- tab groups: Move to New Window ----
+    FakeWindow* A = g_app->active;
+    HWND sA = StripOf(A);
+    int nA = TabCount(sA);
+    int idxT = ActiveTabIndex(sA) == 0 ? 1 : 0;
+    std::string capT = Narrow(TabCaption(sA, idxT));
+    RunCmd(sA, CMD_GROUP_NEW, idxT, 0);
+    Pump(700);
+    FakeWindow* T = FindByName(capT);
+    Check(T && g_app->active == T, "Move to New Window: '%s' is active in its own window", capT.c_str());
+    Check(VisibleFrames() == 2 && IsWindowVisible(A->frame) && IsWindowVisible(T->frame),
+          "two windows on screen now (%d)", VisibleFrames());
+    Check(TabCount(StripOf(T)) == 1 && TabCount(sA) == nA - 1, "the tab left the first window (%d -> %d tabs)", nA,
+          TabCount(sA));
+    Check(GroupOfWin(T) != GroupOfWin(A) && GroupOfWin(T) != 0, "it is a separate tab group");
+    Check(!SameRect(T->frame, A->frame), "the new window is offset so both can be seen");
+    CheckLayout(T, "split window");
+    SaveShot(T->frame, (tag + "07_split.bmp").c_str());
+
+    // a second one
+    int idxU = ActiveTabIndex(sA) == 0 ? 1 : 0;
+    std::string capU = Narrow(TabCaption(sA, idxU));
+    RunCmd(sA, CMD_GROUP_NEW, idxU, 0);
+    Pump(700);
+    FakeWindow* U = FindByName(capU);
+    Check(U && g_app->active == U && VisibleFrames() == 3, "second Move to New Window: three windows (%d)", VisibleFrames());
+
+    // ---- Move to Window: U joins T's window ----
+    int gT = GroupOfWin(T);
+    RunCmd(StripOf(U), CMD_GROUP_MOVE, 0, gT);
+    Pump(700);
+    Check(g_app->active == U && GroupOfWin(U) == gT, "Move to Window: '%s' joined '%s''s window", capU.c_str(), capT.c_str());
+    Check(VisibleFrames() == 2 && !IsWindowVisible(T->frame) && SameRect(U->frame, T->frame),
+          "it took that window's place; the other tab there is hidden (%d visible)", VisibleFrames());
+    HWND sU = StripOf(U);
+    Check(TabCount(sU) == 2 && Narrow(TabCaption(sU, 1)) == capU, "it was added as the last tab of that window: %s",
+          Captions(sU).c_str());
+    Check(TabCount(sA) == nA - 2, "the first window kept its other %d tabs", TabCount(sA));
+
+    // keyboard switching stays within a window's own tabs
+    SendHotkey(VK_LEFT);
+    Pump(700);
+    Check(g_app->active == T && IsWindowVisible(T->frame) && !IsWindowVisible(U->frame) && VisibleFrames() == 2,
+          "Ctrl+Alt+Left cycles through the tabs of that window only");
+
+    // ---- Merge All Windows ----
+    int total = (int)g_app->AllWindows().size();
+    RunCmd(sA, CMD_GROUP_MERGE, 0, 0);
+    Pump(700);
+    Check(VisibleFrames() == 1 && IsWindowVisible(A->frame), "Merge All Windows: one window again (%d)", VisibleFrames());
+    Check(TabCount(sA) == total, "all %d tabs in one window (got %d)", total, TabCount(sA));
 
     // ---- dark theme (Office "Black" theme) ----
     HKEY k;
@@ -946,9 +1134,20 @@ int main() {
         RegCloseKey(k);
     }
     Pump(1500);
-    SaveShot(g_app->active->frame, (std::string(tag) + "06_dark.bmp").c_str());
+    SaveShot(g_app->active->frame, (tag + "06_dark.bmp").c_str());
     RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Office\\16.0\\Common", L"UI Theme");
     Pump(1200);
+
+    // ---- single-window mode off: independent windows, all visible, every tab everywhere ----
+    DispObj ctlSingle;
+    ctlSingle.Add(L"Id", [](WORD, DISPPARAMS*, VARIANT* r) { return RetStr(r, L"wtSingleWindow"); });
+    CallByName(addinDisp, L"WT_OnCheck", { VDisp(&ctlSingle), VBool(false) }, nullptr);
+    Pump(600);
+    Check(VisibleFrames() == total, "single-window mode off: all %d workbook windows visible (%d)", total, VisibleFrames());
+    Check(TabCount(StripOf(g_app->active)) == total, "every window lists every tab");
+    CallByName(addinDisp, L"WT_OnCheck", { VDisp(&ctlSingle), VBool(true) }, nullptr);
+    Pump(900);
+    Check(VisibleFrames() == 1, "single-window mode on again: one window (%d)", VisibleFrames());
 
     // ---- ribbon checkbox: hide and show the tabs ----
     DispObj ctl;
@@ -966,11 +1165,9 @@ int main() {
     CallByName(addinDisp, L"WT_GetPressed", { VDisp(&ctl) }, &res);
     Check(res.vt == VT_BOOL && res.boolVal == VARIANT_FALSE, "ribbon getPressed now false");
     CallByName(addinDisp, L"WT_OnCheck", { VDisp(&ctl), VBool(true) }, nullptr);
-    Pump(600);
+    Pump(900);
     for (FakeWindow* w : g_app->AllWindows()) CheckLayout(w, "tabs shown again");
-
-    // ---- Save from a never-saved workbook uses Excel's own Save command ----
-    // (exercised indirectly: SaveAll skips unsaved new workbooks; Save on a saved one calls Workbook.Save)
+    Check(VisibleFrames() == 1, "tabs back: one window again (%d)", VisibleFrames());
 
     // ---- disable / re-enable the add-in (File > Options > COM Add-ins) ----
     addin->OnDisconnection(ext_dm_UserClosed, &custom);
@@ -978,14 +1175,20 @@ int main() {
     CheckNoStrips("add-in disconnected");
     Check(g_app->sinks.empty() || !g_app->sinks[0], "event subscription removed");
     addin->OnConnection(g_app, ext_cm_AfterStartup, nullptr, &custom);
-    Pump(800);
+    Pump(900);
     for (FakeWindow* w : g_app->AllWindows()) CheckLayout(w, "re-connected");
+    Check(VisibleFrames() == 1, "re-connected: one window again (%d)", VisibleFrames());
 
     // ---- shutdown ----
     addin->OnBeginShutdown(&custom);
     addin->OnDisconnection(ext_dm_HostShutdown, &custom);
     Pump(200);
-    CheckNoStrips("host shutdown");
+    {
+        bool none = true;
+        for (FakeWindow* w : g_app->AllWindows())
+            if (StripOf(w)) none = false;
+        Check(none, "host shutdown: no tab strips remain");
+    }
     if (ribbon) ribbon->Release();
     if (addinDisp) addinDisp->Release();
     ULONG left = addin->Release();

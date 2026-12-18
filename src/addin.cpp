@@ -26,7 +26,7 @@ const wchar_t kRibbonXml[] =
             supertip="Show a tab for every open workbook above the grid. Click a tab to switch workbooks, middle-click to close, drag to reorder, right-click for more."/>
           <checkBox id="wtSingleWindow" label="Single-Window Mode" onAction="WT_OnCheck" getPressed="WT_GetPressed"
             screentip="Single-Window Mode"
-            supertip="When you switch tabs, the workbook takes exactly the place of the current window, so all workbooks behave like one tabbed window."/>
+            supertip="One Excel window per tab group: switching tabs swaps the workbook inside the same window and the other workbook windows stay hidden. Right-click a tab to move it to a new window or into another window."/>
           <checkBox id="wtCloseButtons" label="Close Buttons on Tabs" onAction="WT_OnCheck" getPressed="WT_GetPressed"
             screentip="Close Buttons on Tabs"
             supertip="Show a close button on the current tab and on the tab under the mouse pointer."/>
@@ -162,7 +162,7 @@ public:
             LogV(L"OnDisconnection (mode %d)", (int)mode);
             if (connected_) {
                 connected_ = false;
-                g_mgr.Stop();
+                g_mgr.Stop(mode != ext_dm_HostShutdown);  // Excel exiting: no need to re-show windows
             }
             if (g_ribbonUI) {
                 IDispatch* r = g_ribbonUI;

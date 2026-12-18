@@ -12,18 +12,31 @@ const UINT_PTR kDeskSubclassId = 0x57544253;   // 'WTBS'
 const UINT_PTR kGridSubclassId = 0x57544247;   // 'WTBG'
 const UINT_PTR kFrameSubclassId = 0x57544246;  // 'WTBF'
 
-// Watches the Excel window itself for one thing only: being minimised (single-window mode).
+// Watches the Excel window itself (it only observes; Excel's own handling is unchanged):
+// activation (Excel switching windows by itself), moves (keeping new windows in place) and
+// destruction (showing the next tab of the same window while a workbook closes).
 LRESULT CALLBACK FrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) {
     if (msg == WM_NCDESTROY) {
         RemoveWindowSubclass(hwnd, FrameProc, id);
         return DefSubclassProc(hwnd, msg, wp, lp);
     }
-    LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
-    if (msg == WM_SIZE && wp == SIZE_MINIMIZED) {
+    if (msg == WM_DESTROY) {
         try {
-            g_mgr.OnFrameMinimized(hwnd);
+            g_mgr.OnFrameDestroying(hwnd);
         } catch (...) {
         }
+    }
+    if (msg == WM_ENTERSIZEMOVE || msg == WM_NCLBUTTONDBLCLK || msg == WM_SYSCOMMAND) {
+        UINT sc = (UINT)(wp & 0xFFF0);
+        if (msg != WM_SYSCOMMAND || sc == SC_MOVE || sc == SC_SIZE || sc == SC_MAXIMIZE || sc == SC_RESTORE ||
+            sc == SC_MINIMIZE)
+            g_mgr.OnFrameUserMove(hwnd);
+    }
+    LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
+    try {
+        if (msg == WM_ACTIVATE && LOWORD(wp) != WA_INACTIVE) g_mgr.OnFrameActivated(hwnd);
+        else if (msg == WM_WINDOWPOSCHANGED) g_mgr.OnFrameMoved(hwnd);
+    } catch (...) {
     }
     return r;
 }

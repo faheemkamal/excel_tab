@@ -1,10 +1,10 @@
-Workbook Tabs for Excel 1.0.0
+Workbook Tabs for Excel 1.1.0
 =============================
 
 Tabs for your open workbooks in Excel for Windows (Excel 2013 - Microsoft 365,
-64-bit or 32-bit): one tab per workbook, right above the grid.
+64-bit or 32-bit): one tab per workbook, right above the grid, in ONE window.
 
-INSTALL
+INSTALL / UPDATE
   1. Close Excel.
   2. Double-click Install.cmd (in this folder - extract the zip first).
   3. Start Excel.
@@ -17,19 +17,23 @@ UNINSTALL
 
 USING IT
   Click a tab ............... switch to that workbook
+  Ctrl+Alt+Right / Left ..... next / previous tab
   Middle-click / x .......... close it (Excel asks to save as usual)
   Drag a tab ................ reorder
   Double-click empty space .. new workbook
   Right-click a tab ......... Close Other Tabs, Close Tabs to the Right, Close All,
                               Save, Save All, Copy Full Path, Open Containing Folder,
-                              New Workbook, Options
+                              New Workbook, Move to New Window, Move to Window,
+                              Merge All Windows, Options
   Dot on a tab .............. the workbook has unsaved changes
   View tab > Workbook Tabs .. turn the tabs / single-window mode / close buttons on or off
 
-SINGLE-WINDOW MODE (on by default)
-  When you click a tab, that workbook's window takes the exact place and size of
-  the current one, so all workbooks behave like one tabbed window. Turn it off if
-  you keep workbooks side by side or on different monitors.
+ONE WINDOW, AND TAB GROUPS (single-window mode, on by default)
+  All workbooks share one Excel window: clicking a tab swaps the workbook in,
+  and the other workbook windows stay hidden (no extra taskbar buttons).
+  Want two workbooks side by side? Right-click a tab > Move to New Window.
+  Right-click > Move to Window adds a tab to another window;
+  Merge All Windows Into This One brings everything back together.
 
 NO TABS?
   Excel > File > Options > Add-ins > Manage: COM Add-ins > Go...

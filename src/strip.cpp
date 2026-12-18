@@ -136,12 +136,15 @@ void EnsureFonts(StripState* s, UINT dpi) {
     s->fontDpi = dpi;
 }
 
+// The tabs of this window (its tab group), in display order.
+std::vector<HWND> CurrentTabs(const StripState* s) {
+    std::vector<HWND> list;
+    g_mgr.StripTabs(s->frame, list);
+    return list;
+}
+
 bool OrderMismatch(const StripState* s) {
-    const std::vector<TabInfo>& tabs = g_mgr.Tabs();
-    if (tabs.size() != s->order.size()) return true;
-    for (size_t i = 0; i < tabs.size(); ++i)
-        if (tabs[i].hwnd != s->order[i]) return true;
-    return false;
+    return CurrentTabs(s) != s->order;
 }
 
 RECT TabRect(const StripState* s, int i) {
@@ -185,23 +188,24 @@ void UpdateTooltips(StripState* s) {
 
 void Layout(StripState* s) {
     s->needLayout = false;
-    const std::vector<TabInfo>& tabs = g_mgr.Tabs();
+    std::vector<HWND> list = CurrentTabs(s);
     UINT dpi = DpiForWindow(s->hwnd);
     EnsureFonts(s, dpi);
     Metrics m = GetMetrics(dpi);
     RECT rc;
     GetClientRect(s->hwnd, &rc);
-    int n = (int)tabs.size();
-    if (OrderMismatch(s)) s->ensureActive = true;
-    s->order.resize(n);
+    int n = (int)list.size();
+    if (list != s->order) s->ensureActive = true;
+    s->order = list;
     s->rects.assign(n, RECT{});
     std::vector<int> want(n);
     HDC dc = GetDC(s->hwnd);
     for (int i = 0; i < n; ++i) {
-        s->order[i] = tabs[i].hwnd;
-        HGDIOBJ old = SelectObject(dc, tabs[i].hwnd == s->frame ? s->fontActive : s->font);
+        const TabInfo* t = g_mgr.Find(list[i]);
+        std::wstring caption = t ? t->caption : std::wstring();
+        HGDIOBJ old = SelectObject(dc, list[i] == s->frame ? s->fontActive : s->font);
         SIZE sz = {};
-        GetTextExtentPoint32W(dc, tabs[i].caption.c_str(), (int)tabs[i].caption.size(), &sz);
+        GetTextExtentPoint32W(dc, caption.c_str(), (int)caption.size(), &sz);
         SelectObject(dc, old);
         int w = m.padX + sz.cx + m.textGap + m.closeSz + m.closeMargin;
         want[i] = std::max(m.minW, std::min(m.maxW, w));
@@ -351,7 +355,6 @@ void DrawChevronIcon(const StripState* s, HDC dc, const RECT& r, COLORREF color)
 
 void Paint(StripState* s, HDC hdc) {
     EnsureLayout(s);
-    const std::vector<TabInfo>& tabs = g_mgr.Tabs();
     const Palette& p = g_mgr.Dark() ? kDark : kLight;
     Metrics m = GetMetrics(s->fontDpi);
     RECT rc;
@@ -374,11 +377,13 @@ void Paint(StripState* s, HDC hdc) {
 
     HRGN clip = CreateRectRgn(s->viewLeft, 0, s->viewRight, h);
     SelectClipRgn(mem, clip);
-    int n = (int)std::min(tabs.size(), s->rects.size());
+    int n = (int)std::min(s->order.size(), s->rects.size());
     for (int i = 0; i < n; ++i) {
         RECT r = TabRect(s, i);
         if (r.right <= s->viewLeft || r.left >= s->viewRight) continue;
-        const TabInfo& t = tabs[i];
+        const TabInfo* tp = g_mgr.Find(s->order[i]);
+        if (!tp) continue;
+        const TabInfo& t = *tp;
         bool active = t.hwnd == s->frame;
         bool hover = i == s->hover && !s->dragging;
         if (active) {
@@ -388,7 +393,7 @@ void Paint(StripState* s, HDC hdc) {
             Fill(mem, RECT{ r.left, r.top, r.right, r.top + m.accentH }, p.accent);
         } else {
             if (hover) Fill(mem, RECT{ r.left, r.top, r.right, r.bottom - 1 }, p.hoverBg);
-            bool nextSpecial = i + 1 < n && (tabs[i + 1].hwnd == s->frame || i + 1 == s->hover);
+            bool nextSpecial = i + 1 < n && (s->order[i + 1] == s->frame || i + 1 == s->hover);
             if (!hover && !nextSpecial)
                 Fill(mem, RECT{ r.right - 1, r.top + m.sepInset, r.right, r.bottom - m.sepInset + 1 }, p.sep);
         }
@@ -434,15 +439,15 @@ std::wstring EscapeAmp(const std::wstring& s) {
 }
 
 void ShowTabList(StripState* s) {
-    const std::vector<TabInfo>& tabs = g_mgr.Tabs();
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
-    std::vector<HWND> targets;
-    for (size_t i = 0; i < tabs.size(); ++i) {
-        std::wstring label = EscapeAmp(tabs[i].caption);
-        if (!tabs[i].saved) label += L"  \x25CF";
-        AppendMenuW(menu, MF_STRING | (tabs[i].hwnd == s->frame ? MF_CHECKED : 0), 1000 + i, label.c_str());
-        targets.push_back(tabs[i].hwnd);
+    std::vector<HWND> targets = s->order;
+    for (size_t i = 0; i < targets.size(); ++i) {
+        const TabInfo* t = g_mgr.Find(targets[i]);
+        if (!t) continue;
+        std::wstring label = EscapeAmp(t->caption);
+        if (!t->saved) label += L"  \x25CF";
+        AppendMenuW(menu, MF_STRING | (targets[i] == s->frame ? MF_CHECKED : 0), 1000 + i, label.c_str());
     }
     RECT r = s->dd;
     MapWindowPoints(s->hwnd, HWND_DESKTOP, reinterpret_cast<POINT*>(&r), 2);
@@ -457,17 +462,22 @@ void ShowContextMenu(StripState* s, POINT screen, int idx) {
     HWND target = (idx >= 0 && idx < (int)s->order.size()) ? s->order[idx] : nullptr;
     const TabInfo* t = target ? g_mgr.Find(target) : nullptr;
     if (!t) target = nullptr;
-    int n = (int)g_mgr.Tabs().size();
-    int pos = target ? g_mgr.IndexOf(target) : -1;
+    int n = (int)s->order.size();  // the tabs of this window
+    int pos = target ? idx : -1;
+    std::vector<Manager::GroupLabel> others;  // the other windows (tab groups)
+    g_mgr.OtherGroups(s->frame, others);
     HMENU menu = CreatePopupMenu();
     HMENU opt = CreatePopupMenu();
     HMENU theme = CreatePopupMenu();
-    if (!menu || !opt || !theme) {
+    HMENU moveTo = CreatePopupMenu();
+    if (!menu || !opt || !theme || !moveTo) {
         if (menu) DestroyMenu(menu);
         if (opt) DestroyMenu(opt);
         if (theme) DestroyMenu(theme);
+        if (moveTo) DestroyMenu(moveTo);
         return;
     }
+    bool moveToUsed = false;
     if (t) {
         bool hasFile = !t->path.empty();
         bool isUrl = _wcsnicmp(t->fullName.c_str(), L"http", 4) == 0;
@@ -490,9 +500,23 @@ void ShowContextMenu(StripState* s, POINT screen, int idx) {
         AppendMenuW(menu, MF_STRING, CMD_SAVE_ALL, L"Sa&ve All");
         AppendMenuW(menu, MF_STRING | (n ? 0 : MF_GRAYED), CMD_CLOSE_ALL, L"Close &All");
     }
+    if (g_mgr.Grouping()) {  // tab groups: each group is its own window
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        if (t) {
+            AppendMenuW(menu, MF_STRING | (n > 1 ? 0 : MF_GRAYED), CMD_GROUP_NEW, L"Move to New &Window");
+            for (size_t k = 0; k < others.size(); ++k)
+                AppendMenuW(moveTo, MF_STRING, 2000 + k, EscapeAmp(others[k].label).c_str());
+            AppendMenuW(menu, MF_POPUP | (others.empty() ? MF_GRAYED : 0), reinterpret_cast<UINT_PTR>(moveTo),
+                        L"&Move to Window");
+            moveToUsed = true;
+        }
+        AppendMenuW(menu, MF_STRING | (others.empty() ? MF_GRAYED : 0), CMD_GROUP_MERGE,
+                    L"Mer&ge All Windows Into This One");
+    }
+    if (!moveToUsed) DestroyMenu(moveTo);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(opt, MF_STRING | (g_settings.alignWindows ? MF_CHECKED : 0), CMD_OPT_ALIGN,
-                L"&Single-window mode (switch workbooks in place)");
+                L"&Single-window mode (one Excel window per tab group)");
     AppendMenuW(opt, MF_STRING | (g_settings.showClose ? MF_CHECKED : 0), CMD_OPT_CLOSEBTN,
                 L"Show &close buttons on tabs");
     AppendMenuW(opt, MF_STRING | (g_settings.dblClickNew ? MF_CHECKED : 0), CMD_OPT_DBLCLICK,
@@ -510,7 +534,10 @@ void ShowContextMenu(StripState* s, POINT screen, int idx) {
     int cmd = (int)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, screen.x, screen.y, hwnd,
                                     nullptr);
     DestroyMenu(menu);  // also destroys the sub-menus
-    if (cmd > 0) g_mgr.PostCmd(cmd, target, frame);
+    if (cmd >= 2000 && cmd - 2000 < (int)others.size())
+        g_mgr.PostCmd(CMD_GROUP_MOVE, target, frame, others[cmd - 2000].id);
+    else if (cmd > 0 && cmd < 1000)
+        g_mgr.PostCmd(cmd, target, frame);
 }
 
 void ResetPress(StripState* s) {
@@ -621,10 +648,11 @@ bool HandleMessage(StripState* s, UINT msg, WPARAM wp, LPARAM lp, LRESULT* res) 
             HWND target = s->order[pressIdx];
             Hit h = HitTest(s, pt);
             if (dragging) {
-                int to = dropIdx > pressIdx ? dropIdx - 1 : dropIdx;
-                int from = g_mgr.IndexOf(target);
-                int n = (int)g_mgr.Tabs().size();
-                if (from >= 0 && to >= 0 && n > 0) g_mgr.MoveTab(from, std::min(to, n - 1));
+                // Drop before the tab at dropIdx (or at the end of this window's tabs).
+                if (dropIdx >= 0 && dropIdx != pressIdx && dropIdx != pressIdx + 1) {
+                    HWND before = dropIdx < (int)s->order.size() ? s->order[dropIdx] : nullptr;
+                    g_mgr.MoveTabBefore(target, before);
+                }
             } else if (pressPart == PART_CLOSE && h.part == PART_CLOSE && h.idx == pressIdx) {
                 g_mgr.PostCmd(CMD_CLOSE, target, s->frame);
             } else if (pressPart == PART_TAB && h.idx == pressIdx && target != s->frame) {
@@ -734,6 +762,17 @@ bool HandleMessage(StripState* s, UINT msg, WPARAM wp, LPARAM lp, LRESULT* res) 
         *res = f;
         return true;
     }
+    case WM_WT_TEST_CMD: {  // run a context-menu command on tab HIWORD(wp) as if picked from the menu
+        EnsureLayout(s);
+        int i = (int)HIWORD(wp);
+        HWND target = (i >= 0 && i < (int)s->order.size()) ? s->order[i] : nullptr;
+        g_mgr.PostCmd((int)LOWORD(wp), target, s->frame, (int)lp);
+        *res = 1;
+        return true;
+    }
+    case WM_WT_TEST_GROUP:
+        *res = g_mgr.GroupOf(s->frame);
+        return true;
     case WM_NCDESTROY:
         s->destroyed = true;
         s->tip = nullptr;  // owned popup, destroyed by Windows together with us
