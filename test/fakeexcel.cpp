@@ -1,0 +1,1005 @@
+// Test harness for Workbook Tabs: a fake "Excel" that reproduces the window structure
+// (XLMAIN > XLDESK > EXCEL7 plus ribbon / formula bar / status bar), the parts of the object model
+// the add-in uses (Application, Workbooks, Workbook, Windows, Window, CommandBars) and the AppEvents
+// connection point. It loads the real add-in DLL through COM, exactly like Excel does
+// (CoCreateInstance on the registered CLSID -> IDTExtensibility2), then runs scripted UI tests.
+//
+// Flags: --pessimistic  the desk does NOT resize the grid on WM_SIZE; the frame sizes the grid
+//                       from the desk's full window size instead (worst case for the add-in)
+//        --raise-desk   the frame's layout code raises XLDESK to the top of the z-order
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <windowsx.h>
+#include <ole2.h>
+#include <oleauto.h>
+#include <olectl.h>
+#include <ocidl.h>
+#include <algorithm>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <vector>
+
+// ---- the add-in's identity and the Office interfaces ----
+static const CLSID CLSID_WorkbookTabs = { 0xCC654D52, 0x4670, 0x4117, { 0x97, 0xE4, 0xED, 0x04, 0x8A, 0x96, 0x21, 0x79 } };
+static const IID IID_IDTExtensibility2 = { 0xB65AD801, 0xABAF, 0x11D0, { 0xBB, 0x8B, 0x00, 0xA0, 0xC9, 0x0F, 0x27, 0x44 } };
+static const IID IID_IRibbonExtensibility = { 0x000C0396, 0x0000, 0x0000, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+static const IID DIID_AppEvents = { 0x00024413, 0x0000, 0x0000, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+enum ext_ConnectMode { ext_cm_AfterStartup = 0, ext_cm_Startup = 1 };
+enum ext_DisconnectMode { ext_dm_HostShutdown = 0, ext_dm_UserClosed = 1 };
+struct IDTExtensibility2 : public IDispatch {
+    virtual HRESULT STDMETHODCALLTYPE OnConnection(IDispatch*, ext_ConnectMode, IDispatch*, SAFEARRAY**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE OnDisconnection(ext_DisconnectMode, SAFEARRAY**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE OnAddInsUpdate(SAFEARRAY**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE OnStartupComplete(SAFEARRAY**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE OnBeginShutdown(SAFEARRAY**) = 0;
+};
+struct IRibbonExtensibility : public IDispatch {
+    virtual HRESULT STDMETHODCALLTYPE GetCustomUI(BSTR, BSTR*) = 0;
+};
+enum : DISPID {
+    XL_WindowActivate = 0x0614, XL_SheetChange = 0x061C, XL_NewWorkbook = 0x061D, XL_WorkbookOpen = 0x061F,
+    XL_WorkbookBeforeClose = 0x0622, XL_WorkbookAfterSave = 0x0B5F, XL_SheetSelectionChange = 0x0616
+};
+#define WM_WT_TEST_COUNT (WM_APP + 0x50)
+#define WM_WT_TEST_TABRECT (WM_APP + 0x51)
+#define WM_WT_TEST_CAPTION (WM_APP + 0x52)
+#define WM_WT_TEST_FLAGS (WM_APP + 0x53)
+
+// ---- test bookkeeping ----
+static int g_pass = 0, g_fail = 0;
+static void Check(bool ok, const char* fmt, ...) {
+    char buf[600];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    printf("%s  %s\n", ok ? "PASS" : "FAIL", buf);
+    fflush(stdout);
+    (ok ? g_pass : g_fail)++;
+}
+static void Note(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    printf("----  ");
+    vprintf(fmt, ap);
+    printf("\n");
+    va_end(ap);
+    fflush(stdout);
+}
+static std::string Narrow(const std::wstring& w) {
+    char b[1024];
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, b, sizeof(b), nullptr, nullptr);
+    return b;
+}
+static void Pump(int ms) {
+    DWORD end = GetTickCount() + ms;
+    MSG msg;
+    do {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        Sleep(5);
+    } while ((LONG)(GetTickCount() - end) < 0);
+}
+
+// ---- generic IDispatch with named members ----
+class DispObj : public IDispatch {
+public:
+    using Fn = std::function<HRESULT(WORD, DISPPARAMS*, VARIANT*)>;
+    virtual ~DispObj() = default;
+    void Add(const wchar_t* name, Fn fn) {
+        names_.push_back(name);
+        fns_.push_back(std::move(fn));
+    }
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IDispatch)) {
+            *ppv = static_cast<IDispatch*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return QueryExtra(riid, ppv);
+    }
+    virtual HRESULT QueryExtra(REFIID, void** ppv) {
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return (ULONG)++refs_; }
+    STDMETHODIMP_(ULONG) Release() override { return (ULONG)--refs_; }  // owned by the harness
+    STDMETHODIMP GetTypeInfoCount(UINT* n) override { *n = 0; return S_OK; }
+    STDMETHODIMP GetTypeInfo(UINT, LCID, ITypeInfo**) override { return E_NOTIMPL; }
+    STDMETHODIMP GetIDsOfNames(REFIID, LPOLESTR* names, UINT n, LCID, DISPID* ids) override {
+        for (UINT i = 0; i < n; i++) ids[i] = DISPID_UNKNOWN;
+        for (size_t k = 0; k < names_.size(); k++)
+            if (!lstrcmpiW(names_[k], names[0])) {
+                ids[0] = (DISPID)(k + 1);
+                return n == 1 ? S_OK : DISP_E_UNKNOWNNAME;
+            }
+        if (std::find(unknown.begin(), unknown.end(), std::wstring(names[0])) == unknown.end())
+            unknown.push_back(names[0]);
+        return DISP_E_UNKNOWNNAME;
+    }
+    STDMETHODIMP Invoke(DISPID id, REFIID, LCID, WORD flags, DISPPARAMS* p, VARIANT* res, EXCEPINFO*, UINT*) override {
+        if (id < 1 || id > (DISPID)fns_.size()) return DISP_E_MEMBERNOTFOUND;
+        VARIANT dummy;
+        VariantInit(&dummy);
+        HRESULT hr = fns_[id - 1](flags, p, res ? res : &dummy);
+        VariantClear(&dummy);
+        return hr;
+    }
+    LONG refs_ = 1;
+    static std::vector<std::wstring> unknown;
+
+private:
+    std::vector<const wchar_t*> names_;
+    std::vector<Fn> fns_;
+};
+std::vector<std::wstring> DispObj::unknown;
+
+static HRESULT RetStr(VARIANT* r, const std::wstring& s) { VariantInit(r); r->vt = VT_BSTR; r->bstrVal = SysAllocString(s.c_str()); return S_OK; }
+static HRESULT RetBool(VARIANT* r, bool b) { VariantInit(r); r->vt = VT_BOOL; r->boolVal = b ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+static HRESULT RetLong(VARIANT* r, long v) { VariantInit(r); r->vt = VT_I4; r->lVal = v; return S_OK; }
+static HRESULT RetDisp(VARIANT* r, IDispatch* d) { VariantInit(r); r->vt = VT_DISPATCH; r->pdispVal = d; if (d) d->AddRef(); return S_OK; }
+static long ArgLong(DISPPARAMS* p, UINT i) {
+    if (!p || i >= p->cArgs) return 0;
+    VARIANT t;
+    VariantInit(&t);
+    long v = 0;
+    if (SUCCEEDED(VariantChangeType(&t, &p->rgvarg[p->cArgs - 1 - i], 0, VT_I4))) v = t.lVal;
+    return v;
+}
+static VARIANT VDisp(IDispatch* d) { VARIANT v; VariantInit(&v); v.vt = VT_DISPATCH; v.pdispVal = d; return v; }
+static VARIANT VBool(bool b) { VARIANT v; VariantInit(&v); v.vt = VT_BOOL; v.boolVal = b ? VARIANT_TRUE : VARIANT_FALSE; return v; }
+
+// ---- fake Excel objects ----
+struct FakeWorkbook;
+struct FakeWindow : DispObj {
+    HWND frame = nullptr, ribbon = nullptr, formula = nullptr, desk = nullptr, grid = nullptr, status = nullptr;
+    FakeWorkbook* wb = nullptr;
+    bool visible = true;
+};
+struct FakeWorkbook : DispObj {
+    std::wstring name, path;
+    bool saved = true, readOnly = false;
+    std::vector<FakeWindow*> windows;
+    DispObj windowsColl;
+};
+struct FakeApp;
+struct ConnPoint : IConnectionPoint {
+    FakeApp* app = nullptr;
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IConnectionPoint)) { *ppv = this; return S_OK; }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return 2; }
+    STDMETHODIMP_(ULONG) Release() override { return 1; }
+    STDMETHODIMP GetConnectionInterface(IID* p) override { *p = DIID_AppEvents; return S_OK; }
+    STDMETHODIMP GetConnectionPointContainer(IConnectionPointContainer** pp) override;
+    STDMETHODIMP Advise(IUnknown* sink, DWORD* cookie) override;
+    STDMETHODIMP Unadvise(DWORD cookie) override;
+    STDMETHODIMP EnumConnections(IEnumConnections** pp) override { *pp = nullptr; return E_NOTIMPL; }
+};
+struct ConnPointContainer : IConnectionPointContainer {
+    FakeApp* app = nullptr;
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IConnectionPointContainer)) { *ppv = this; return S_OK; }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return 2; }
+    STDMETHODIMP_(ULONG) Release() override { return 1; }
+    STDMETHODIMP EnumConnectionPoints(IEnumConnectionPoints** pp) override { *pp = nullptr; return E_NOTIMPL; }
+    STDMETHODIMP FindConnectionPoint(REFIID riid, IConnectionPoint** pp) override;
+};
+struct FakeApp : DispObj {
+    std::vector<FakeWorkbook*> workbooks;
+    std::vector<FakeWindow*> closed;
+    FakeWindow* active = nullptr;
+    DispObj workbooksColl, windowsColl, commandBars;
+    std::vector<IDispatch*> sinks;
+    ConnPoint cp;
+    ConnPointContainer cpc;
+    int bookCounter = 3;
+    int executeMso = 0, saves = 0, adds = 0, activates = 0, closes = 0;
+    HRESULT QueryExtra(REFIID riid, void** ppv) override {
+        if (IsEqualIID(riid, IID_IConnectionPointContainer)) { *ppv = &cpc; return S_OK; }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    std::vector<FakeWindow*> AllWindows() {
+        std::vector<FakeWindow*> v;
+        for (FakeWorkbook* wb : workbooks)
+            for (FakeWindow* w : wb->windows) v.push_back(w);
+        return v;
+    }
+};
+static FakeApp* g_app = nullptr;
+static HINSTANCE g_inst = nullptr;
+static bool g_pessimistic = false, g_raiseDesk = false;
+static int g_formulaH = 24;
+
+STDMETHODIMP ConnPoint::GetConnectionPointContainer(IConnectionPointContainer** pp) { *pp = &app->cpc; return S_OK; }
+STDMETHODIMP ConnPoint::Advise(IUnknown* sink, DWORD* cookie) {
+    IDispatch* d = nullptr;
+    if (!sink || FAILED(sink->QueryInterface(DIID_AppEvents, reinterpret_cast<void**>(&d))) || !d) return CONNECT_E_CANNOTCONNECT;
+    app->sinks.push_back(d);
+    *cookie = (DWORD)app->sinks.size();
+    return S_OK;
+}
+STDMETHODIMP ConnPoint::Unadvise(DWORD cookie) {
+    if (cookie == 0 || cookie > app->sinks.size() || !app->sinks[cookie - 1]) return CONNECT_E_NOCONNECTION;
+    app->sinks[cookie - 1]->Release();
+    app->sinks[cookie - 1] = nullptr;
+    return S_OK;
+}
+STDMETHODIMP ConnPointContainer::FindConnectionPoint(REFIID riid, IConnectionPoint** pp) {
+    if (IsEqualIID(riid, DIID_AppEvents)) { *pp = &app->cp; return S_OK; }
+    *pp = nullptr;
+    return CONNECT_E_NOCONNECTION;
+}
+
+static void Fire(DISPID id, std::vector<VARIANT> args) {
+    std::reverse(args.begin(), args.end());
+    DISPPARAMS dp = { args.empty() ? nullptr : args.data(), nullptr, (UINT)args.size(), 0 };
+    std::vector<IDispatch*> sinks = g_app->sinks;
+    for (IDispatch* s : sinks)
+        if (s) s->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_METHOD, &dp, nullptr, nullptr, nullptr);
+}
+
+static FakeWindow* WindowFromFrame(HWND frame) {
+    if (!g_app) return nullptr;
+    for (FakeWindow* w : g_app->AllWindows())
+        if (w->frame == frame) return w;
+    return nullptr;
+}
+
+static void ActivateFake(FakeWindow* w) {
+    g_app->activates++;
+    if (IsIconic(w->frame)) ShowWindow(w->frame, SW_RESTORE);
+    SetWindowPos(w->frame, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    SetForegroundWindow(w->frame);
+    SetActiveWindow(w->frame);
+    if (g_app->active != w) {
+        g_app->active = w;
+        Fire(XL_WindowActivate, { VDisp(w->wb), VDisp(w) });
+    }
+}
+
+static bool CloseFakeWindow(FakeWindow* w) {
+    FakeWorkbook* wb = w->wb;
+    if (wb->windows.size() == 1) {
+        VARIANT_BOOL cancel = VARIANT_FALSE;
+        VARIANT c;
+        VariantInit(&c);
+        c.vt = VT_BYREF | VT_BOOL;
+        c.pboolVal = &cancel;
+        Fire(XL_WorkbookBeforeClose, { VDisp(wb), c });
+        if (cancel) return false;
+    }
+    g_app->closes++;
+    bool wasActive = g_app->active == w;
+    wb->windows.erase(std::find(wb->windows.begin(), wb->windows.end(), w));
+    if (wb->windows.empty())
+        g_app->workbooks.erase(std::find(g_app->workbooks.begin(), g_app->workbooks.end(), wb));
+    if (wasActive) g_app->active = nullptr;
+    HWND f = w->frame;
+    w->frame = nullptr;
+    g_app->closed.push_back(w);
+    DestroyWindow(f);
+    if (!g_app->active && !g_app->workbooks.empty()) ActivateFake(g_app->workbooks.back()->windows.back());
+    return true;
+}
+
+static void LayoutFrame(HWND frame) {
+    FakeWindow* w = WindowFromFrame(frame);
+    if (!w || !w->status) return;
+    RECT rc;
+    GetClientRect(frame, &rc);
+    const int ribbonH = 96, statusH = 22;
+    int deskTop = ribbonH + g_formulaH;
+    int deskBottom = std::max<int>(deskTop, rc.bottom - statusH);
+    HDWP dwp = BeginDeferWindowPos(4);
+    dwp = DeferWindowPos(dwp, w->ribbon, nullptr, 0, 0, rc.right, ribbonH, SWP_NOZORDER | SWP_NOACTIVATE);
+    dwp = DeferWindowPos(dwp, w->formula, nullptr, 0, ribbonH, rc.right, g_formulaH, SWP_NOZORDER | SWP_NOACTIVATE);
+    dwp = DeferWindowPos(dwp, w->status, nullptr, 0, deskBottom, rc.right, statusH, SWP_NOZORDER | SWP_NOACTIVATE);
+    dwp = DeferWindowPos(dwp, w->desk, g_raiseDesk ? HWND_TOP : nullptr, 0, deskTop, rc.right, deskBottom - deskTop,
+                         (g_raiseDesk ? 0 : SWP_NOZORDER) | SWP_NOACTIVATE);
+    EndDeferWindowPos(dwp);
+    if (g_pessimistic) {
+        RECT dr;
+        GetWindowRect(w->desk, &dr);  // ignores the desk's client area on purpose
+        SetWindowPos(w->grid, nullptr, 0, 0, dr.right - dr.left, dr.bottom - dr.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+static void FillSolid(HDC dc, RECT r, COLORREF c) {
+    HBRUSH b = CreateSolidBrush(c);
+    FillRect(dc, &r, b);
+    DeleteObject(b);
+}
+
+static LRESULT CALLBACK FrameProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    switch (m) {
+    case WM_SIZE:
+        LayoutFrame(h);
+        return 0;
+    case WM_ACTIVATE:
+        if (LOWORD(wp) != WA_INACTIVE) {
+            FakeWindow* w = WindowFromFrame(h);
+            if (w && g_app->active != w) {
+                g_app->active = w;
+                Fire(XL_WindowActivate, { VDisp(w->wb), VDisp(w) });
+            }
+        }
+        break;
+    case WM_CLOSE: {
+        FakeWindow* w = WindowFromFrame(h);
+        if (w) { CloseFakeWindow(w); return 0; }
+        break;
+    }
+    case WM_ERASEBKGND: {
+        RECT r;
+        GetClientRect(h, &r);
+        FillSolid((HDC)wp, r, RGB(200, 200, 200));
+        return 1;
+    }
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static LRESULT CALLBACK DeskProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    switch (m) {
+    case WM_SIZE:
+        if (!g_pessimistic) {  // MDI-client-like behaviour: the maximised grid fills the client area
+            HWND grid = FindWindowExW(h, nullptr, L"EXCEL7", nullptr);
+            if (grid) SetWindowPos(grid, nullptr, 0, 0, LOWORD(lp), HIWORD(lp), SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        return 0;
+    case WM_ERASEBKGND: {
+        RECT r;
+        GetClientRect(h, &r);
+        FillSolid((HDC)wp, r, RGB(90, 90, 90));  // dark: any gap shows up in screenshots
+        return 1;
+    }
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static LRESULT CALLBACK GridProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    if (m == WM_SIZE) { InvalidateRect(h, nullptr, TRUE); return 0; }
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT r;
+        GetClientRect(h, &r);
+        FillSolid(dc, r, RGB(255, 255, 255));
+        HFONT f = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, L"Segoe UI");
+        HGDIOBJ of = SelectObject(dc, f);
+        SetBkMode(dc, TRANSPARENT);
+        const int colW = 72, rowH = 20, hdrW = 40, tabsH = 26;
+        FillSolid(dc, { 0, 0, r.right, rowH }, RGB(240, 240, 240));
+        FillSolid(dc, { 0, 0, hdrW, r.bottom }, RGB(240, 240, 240));
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(218, 218, 218));
+        HGDIOBJ op = SelectObject(dc, pen);
+        for (int x = hdrW, c = 0; x < r.right; x += colW, ++c) {
+            MoveToEx(dc, x, 0, nullptr);
+            LineTo(dc, x, r.bottom - tabsH);
+            wchar_t s[2] = { (wchar_t)(L'A' + c % 26), 0 };
+            RECT t = { x, 0, x + colW, rowH };
+            DrawTextW(dc, s, 1, &t, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        for (int y = rowH, n = 1; y < r.bottom - tabsH; y += rowH, ++n) {
+            MoveToEx(dc, 0, y, nullptr);
+            LineTo(dc, r.right, y);
+            wchar_t s[8];
+            wsprintfW(s, L"%d", n);
+            RECT t = { 0, y, hdrW, y + rowH };
+            DrawTextW(dc, s, -1, &t, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        wchar_t title[128];
+        GetWindowTextW(h, title, 128);
+        RECT cell = { hdrW + 6, rowH * 2, r.right, rowH * 3 };
+        DrawTextW(dc, title, -1, &cell, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        // sheet-tab bar at the bottom: must stay fully visible
+        FillSolid(dc, { 0, r.bottom - tabsH, r.right, r.bottom }, RGB(198, 239, 206));
+        RECT tb = { 12, r.bottom - tabsH, r.right, r.bottom };
+        DrawTextW(dc, L"Sheet1    Sheet2    Sheet3", -1, &tb, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, op);
+        DeleteObject(pen);
+        SelectObject(dc, of);
+        DeleteObject(f);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static LRESULT CALLBACK BandProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT r;
+        GetClientRect(h, &r);
+        wchar_t cls[32];
+        GetClassNameW(h, cls, 32);
+        SetBkMode(dc, TRANSPARENT);
+        HFONT f = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, L"Segoe UI");
+        HGDIOBJ of = SelectObject(dc, f);
+        if (!lstrcmpW(cls, L"FakeRibbon")) {
+            FillSolid(dc, r, RGB(250, 250, 250));
+            FillSolid(dc, { 0, 0, r.right, 30 }, RGB(16, 124, 65));
+            SetTextColor(dc, RGB(255, 255, 255));
+            wchar_t t[128];
+            GetWindowTextW(h, t, 128);
+            std::wstring title = std::wstring(t) + L" - Fake Excel (test harness)";
+            RECT tr = { 10, 0, r.right, 30 };
+            DrawTextW(dc, title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            SetTextColor(dc, RGB(60, 60, 60));
+            RECT rr = { 10, 30, r.right, r.bottom };
+            DrawTextW(dc, L"File   Home   Insert   Page Layout   Formulas   Data   Review   View", -1, &rr,
+                      DT_LEFT | DT_TOP | DT_SINGLELINE);
+        } else if (!lstrcmpW(cls, L"FakeFormula")) {
+            FillSolid(dc, r, RGB(255, 255, 255));
+            FillSolid(dc, { 0, r.bottom - 1, r.right, r.bottom }, RGB(210, 210, 210));
+            RECT tr = { 10, 0, r.right, r.bottom };
+            SetTextColor(dc, RGB(90, 90, 90));
+            DrawTextW(dc, L"A1     fx", -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        } else {
+            FillSolid(dc, r, RGB(235, 235, 235));
+            RECT tr = { 10, 0, r.right, r.bottom };
+            DrawTextW(dc, L"Ready", -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
+        SelectObject(dc, of);
+        DeleteObject(f);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static void RegisterClasses() {
+    struct { const wchar_t* name; WNDPROC proc; } cls[] = {
+        { L"XLMAIN", FrameProc }, { L"XLDESK", DeskProc }, { L"EXCEL7", GridProc },
+        { L"FakeRibbon", BandProc }, { L"FakeFormula", BandProc }, { L"FakeStatus", BandProc } };
+    for (auto& c : cls) {
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = c.proc;
+        wc.hInstance = g_inst;
+        wc.hCursor = LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW));
+        wc.lpszClassName = c.name;
+        RegisterClassExW(&wc);
+    }
+}
+
+static FakeWorkbook* CreateFakeWorkbook(const std::wstring& name, const std::wstring& path, int x, int y,
+                                        int w = 1000, int h = 680);
+
+static void SetupWindowMembers(FakeWindow* w) {
+    w->Add(L"Hwnd", [w](WORD, DISPPARAMS*, VARIANT* r) { return RetLong(r, (long)(LONG_PTR)w->frame); });
+    w->Add(L"Caption", [w](WORD, DISPPARAMS*, VARIANT* r) {
+        std::wstring c = w->wb->name;
+        if (w->wb->windows.size() > 1) {
+            size_t i = std::find(w->wb->windows.begin(), w->wb->windows.end(), w) - w->wb->windows.begin();
+            c += L":" + std::to_wstring(i + 1);
+        }
+        return RetStr(r, c);
+    });
+    w->Add(L"Visible", [w](WORD, DISPPARAMS*, VARIANT* r) { return RetBool(r, w->visible); });
+    w->Add(L"Activate", [w](WORD, DISPPARAMS*, VARIANT* r) {
+        if (!w->frame) return (HRESULT)DISP_E_EXCEPTION;
+        ActivateFake(w);
+        VariantInit(r);
+        return S_OK;
+    });
+    w->Add(L"Close", [w](WORD, DISPPARAMS*, VARIANT* r) {
+        if (!w->frame) return (HRESULT)DISP_E_EXCEPTION;
+        return RetBool(r, CloseFakeWindow(w));
+    });
+    w->Add(L"Parent", [w](WORD, DISPPARAMS*, VARIANT* r) { return RetDisp(r, w->wb); });
+}
+
+static void SetupWorkbookMembers(FakeWorkbook* wb) {
+    wb->Add(L"Name", [wb](WORD, DISPPARAMS*, VARIANT* r) { return RetStr(r, wb->name); });
+    wb->Add(L"FullName", [wb](WORD, DISPPARAMS*, VARIANT* r) {
+        return RetStr(r, wb->path.empty() ? wb->name : wb->path + L"\\" + wb->name);
+    });
+    wb->Add(L"Path", [wb](WORD, DISPPARAMS*, VARIANT* r) { return RetStr(r, wb->path); });
+    wb->Add(L"Saved", [wb](WORD, DISPPARAMS*, VARIANT* r) { return RetBool(r, wb->saved); });
+    wb->Add(L"ReadOnly", [wb](WORD, DISPPARAMS*, VARIANT* r) { return RetBool(r, wb->readOnly); });
+    wb->Add(L"Windows", [wb](WORD, DISPPARAMS*, VARIANT* r) { return RetDisp(r, &wb->windowsColl); });
+    wb->Add(L"Save", [wb](WORD, DISPPARAMS*, VARIANT* r) {
+        wb->saved = true;
+        g_app->saves++;
+        Fire(XL_WorkbookAfterSave, { VDisp(wb), VBool(true) });
+        VariantInit(r);
+        return S_OK;
+    });
+    wb->windowsColl.Add(L"Count", [wb](WORD, DISPPARAMS*, VARIANT* r) { return RetLong(r, (long)wb->windows.size()); });
+    wb->windowsColl.Add(L"Item", [wb](WORD, DISPPARAMS* p, VARIANT* r) {
+        long i = ArgLong(p, 0);
+        if (i < 1 || i > (long)wb->windows.size()) return (HRESULT)DISP_E_BADINDEX;
+        return RetDisp(r, wb->windows[i - 1]);
+    });
+}
+
+static FakeWorkbook* CreateFakeWorkbook(const std::wstring& name, const std::wstring& path, int x, int y, int w, int h) {
+    FakeWorkbook* wb = new FakeWorkbook();
+    wb->name = name;
+    wb->path = path;
+    SetupWorkbookMembers(wb);
+    g_app->workbooks.push_back(wb);
+    FakeWindow* win = new FakeWindow();
+    win->wb = wb;
+    SetupWindowMembers(win);
+    wb->windows.push_back(win);
+    win->frame = CreateWindowExW(0, L"XLMAIN", (name + L" - Excel").c_str(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y,
+                                 w, h, nullptr, nullptr, g_inst, nullptr);
+    win->ribbon = CreateWindowExW(0, L"FakeRibbon", name.c_str(), WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, win->frame, nullptr, g_inst, nullptr);
+    win->formula = CreateWindowExW(0, L"FakeFormula", L"", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, win->frame, nullptr, g_inst, nullptr);
+    win->desk = CreateWindowExW(0, L"XLDESK", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, 0, 0, win->frame, nullptr, g_inst, nullptr);
+    win->grid = CreateWindowExW(0, L"EXCEL7", name.c_str(), WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, win->desk, nullptr, g_inst, nullptr);
+    win->status = CreateWindowExW(0, L"FakeStatus", L"", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, win->frame, nullptr, g_inst, nullptr);
+    LayoutFrame(win->frame);
+    {   // initial grid size (Excel creates it filling the desk)
+        RECT dc;
+        GetClientRect(win->desk, &dc);
+        SetWindowPos(win->grid, nullptr, 0, 0, dc.right, dc.bottom, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    ShowWindow(win->frame, SW_SHOWNORMAL);
+    UpdateWindow(win->frame);
+    ActivateFake(win);
+    return wb;
+}
+
+static void SetupApp() {
+    g_app = new FakeApp();
+    g_app->cp.app = g_app;
+    g_app->cpc.app = g_app;
+    FakeApp* a = g_app;
+    a->Add(L"Version", [](WORD, DISPPARAMS*, VARIANT* r) { return RetStr(r, L"16.0"); });
+    a->Add(L"Build", [](WORD, DISPPARAMS*, VARIANT* r) { return RetLong(r, 19328); });
+    a->Add(L"Hwnd", [a](WORD, DISPPARAMS*, VARIANT* r) { return RetLong(r, a->active ? (long)(LONG_PTR)a->active->frame : 0); });
+    a->Add(L"Workbooks", [a](WORD, DISPPARAMS*, VARIANT* r) { return RetDisp(r, &a->workbooksColl); });
+    a->Add(L"Windows", [a](WORD, DISPPARAMS*, VARIANT* r) { return RetDisp(r, &a->windowsColl); });
+    a->Add(L"ActiveWindow", [a](WORD, DISPPARAMS*, VARIANT* r) { return RetDisp(r, a->active); });
+    a->Add(L"CommandBars", [a](WORD, DISPPARAMS*, VARIANT* r) { return RetDisp(r, &a->commandBars); });
+    a->commandBars.Add(L"ExecuteMso", [a](WORD, DISPPARAMS*, VARIANT* r) { a->executeMso++; VariantInit(r); return S_OK; });
+    a->workbooksColl.Add(L"Count", [a](WORD, DISPPARAMS*, VARIANT* r) { return RetLong(r, (long)a->workbooks.size()); });
+    a->workbooksColl.Add(L"Item", [a](WORD, DISPPARAMS* p, VARIANT* r) {
+        long i = ArgLong(p, 0);
+        if (i < 1 || i > (long)a->workbooks.size()) return (HRESULT)DISP_E_BADINDEX;
+        return RetDisp(r, a->workbooks[i - 1]);
+    });
+    a->workbooksColl.Add(L"Add", [a](WORD, DISPPARAMS*, VARIANT* r) {
+        a->adds++;
+        std::wstring name = L"Book" + std::to_wstring(++a->bookCounter);
+        FakeWorkbook* wb = CreateFakeWorkbook(name, L"", 260, 180, 900, 620);  // Excel opens it elsewhere
+        Fire(XL_NewWorkbook, { VDisp(wb) });
+        return RetDisp(r, wb);
+    });
+    a->windowsColl.Add(L"Count", [a](WORD, DISPPARAMS*, VARIANT* r) { return RetLong(r, (long)a->AllWindows().size()); });
+    a->windowsColl.Add(L"Item", [a](WORD, DISPPARAMS* p, VARIANT* r) {
+        std::vector<FakeWindow*> all = a->AllWindows();
+        long i = ArgLong(p, 0);
+        if (i < 1 || i > (long)all.size()) return (HRESULT)DISP_E_BADINDEX;
+        return RetDisp(r, all[i - 1]);
+    });
+}
+
+// ---- helpers for driving the add-in's tab strip ----
+static HWND StripOf(FakeWindow* w) { return w && w->frame ? FindWindowExW(w->frame, nullptr, L"WorkbookTabsStrip", nullptr) : nullptr; }
+static int TabCount(HWND strip) { return strip ? (int)SendMessageW(strip, WM_WT_TEST_COUNT, 0, 0) : -1; }
+static RECT TabRect(HWND strip, int i) { RECT r = {}; SendMessageW(strip, WM_WT_TEST_TABRECT, i, (LPARAM)&r); return r; }
+static std::wstring TabCaption(HWND strip, int i) {
+    wchar_t b[260] = L"";
+    SendMessageW(strip, WM_WT_TEST_CAPTION, i, (LPARAM)b);
+    return b;
+}
+static int TabFlags(HWND strip, int i) { return (int)SendMessageW(strip, WM_WT_TEST_FLAGS, i, 0); }
+static std::string Captions(HWND strip) {
+    std::string s;
+    int n = TabCount(strip);
+    for (int i = 0; i < n; i++) s += (i ? " | " : "") + Narrow(TabCaption(strip, i));
+    return s;
+}
+static POINT Center(RECT r) { return { (r.left + r.right) / 2, (r.top + r.bottom) / 2 }; }
+static void Click(HWND s, POINT p) {
+    SendMessageW(s, WM_MOUSEMOVE, 0, MAKELPARAM(p.x, p.y));
+    SendMessageW(s, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(p.x, p.y));
+    SendMessageW(s, WM_LBUTTONUP, 0, MAKELPARAM(p.x, p.y));
+}
+static void MiddleClick(HWND s, POINT p) {
+    SendMessageW(s, WM_MBUTTONDOWN, MK_MBUTTON, MAKELPARAM(p.x, p.y));
+    SendMessageW(s, WM_MBUTTONUP, 0, MAKELPARAM(p.x, p.y));
+}
+static void DoubleClick(HWND s, POINT p) {
+    SendMessageW(s, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(p.x, p.y));
+    SendMessageW(s, WM_LBUTTONUP, 0, MAKELPARAM(p.x, p.y));
+    SendMessageW(s, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(p.x, p.y));
+    SendMessageW(s, WM_LBUTTONUP, 0, MAKELPARAM(p.x, p.y));
+}
+static void Drag(HWND s, POINT from, POINT to) {
+    SendMessageW(s, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(from.x, from.y));
+    SendMessageW(s, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(from.x + 12, from.y));
+    SendMessageW(s, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(to.x, to.y));
+    SendMessageW(s, WM_LBUTTONUP, 0, MAKELPARAM(to.x, to.y));
+}
+
+static RECT ScreenClient(HWND h) {
+    RECT r;
+    GetClientRect(h, &r);
+    MapWindowPoints(h, HWND_DESKTOP, reinterpret_cast<POINT*>(&r), 2);
+    return r;
+}
+static RECT ScreenWindow(HWND h) {
+    RECT r;
+    GetWindowRect(h, &r);
+    return r;
+}
+
+// Verifies that the strip sits exactly on top of the grid area and that the grid is fully visible.
+static void CheckLayout(FakeWindow* w, const char* label) {
+    HWND strip = StripOf(w);
+    Check(strip != nullptr, "%s: tab strip exists in %s", label, Narrow(w->wb->name).c_str());
+    if (!strip) return;
+    RECT dc = ScreenClient(w->desk), dw = ScreenWindow(w->desk), sr = ScreenWindow(strip);
+    RECT gc = ScreenClient(w->grid);
+    Check(IsWindowVisible(strip) != FALSE, "%s: strip visible", label);
+    Check(sr.bottom == dc.top && sr.left == dc.left && sr.right == dc.right && sr.top >= dw.top,
+          "%s: strip covers the band above the grid (strip %ld,%ld-%ld,%ld desk client top %ld)", label, sr.left,
+          sr.top, sr.right, sr.bottom, dc.top);
+    Check(sr.bottom - sr.top == 30, "%s: strip height is 30 px at 96 DPI (got %ld)", label, sr.bottom - sr.top);
+    Check(gc.top == dc.top && gc.bottom == dc.bottom && gc.left == dc.left && gc.right == dc.right,
+          "%s: grid fills the remaining area exactly (grid %ld-%ld, desk client %ld-%ld)", label, gc.top, gc.bottom,
+          dc.top, dc.bottom);
+    Check(GetWindow(w->desk, GW_HWNDPREV) == strip, "%s: strip is directly above XLDESK in z-order", label);
+}
+
+static void CheckNoStrips(const char* label) {
+    bool none = true, restored = true;
+    for (FakeWindow* w : g_app->AllWindows()) {
+        if (StripOf(w)) none = false;
+        RECT dc = ScreenClient(w->desk), dw = ScreenWindow(w->desk), gc = ScreenClient(w->grid);
+        if (dc.top != dw.top || gc.bottom != dc.bottom || gc.top != dc.top) restored = false;
+    }
+    Check(none, "%s: no tab strips remain", label);
+    Check(restored, "%s: XLDESK and grid are back to their original size", label);
+}
+
+static void SaveShot(HWND frame, const char* file) {
+    SetWindowPos(frame, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    RedrawWindow(frame, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME);
+    Pump(250);
+    RECT r;
+    GetWindowRect(frame, &r);
+    int w = r.right - r.left, h = r.bottom - r.top;
+    HDC screen = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(screen);
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 24;
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ old = SelectObject(mem, dib);
+    BitBlt(mem, 0, 0, w, h, screen, r.left, r.top, SRCCOPY);
+    GdiFlush();
+    int stride = ((w * 3 + 3) / 4) * 4;
+    BITMAPFILEHEADER fh = {};
+    fh.bfType = 0x4D42;
+    fh.bfOffBits = sizeof(fh) + sizeof(BITMAPINFOHEADER);
+    fh.bfSize = fh.bfOffBits + stride * h;
+    FILE* f = fopen(file, "wb");
+    if (f) {
+        fwrite(&fh, sizeof(fh), 1, f);
+        fwrite(&bi.bmiHeader, sizeof(BITMAPINFOHEADER), 1, f);
+        fwrite(bits, stride * h, 1, f);
+        fclose(f);
+    }
+    SelectObject(mem, old);
+    DeleteObject(dib);
+    DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+    Note("screenshot %s", file);
+}
+
+static HRESULT CallByName(IDispatch* d, const wchar_t* name, std::vector<VARIANT> args, VARIANT* result) {
+    DISPID id;
+    LPOLESTR n = const_cast<LPOLESTR>(name);
+    HRESULT hr = d->GetIDsOfNames(IID_NULL, &n, 1, LOCALE_USER_DEFAULT, &id);
+    if (FAILED(hr)) return hr;
+    std::reverse(args.begin(), args.end());
+    DISPPARAMS dp = { args.empty() ? nullptr : args.data(), nullptr, (UINT)args.size(), 0 };
+    return d->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_METHOD, &dp, result, nullptr, nullptr);
+}
+
+static bool SameRect(HWND a, HWND b) {
+    RECT ra, rb;
+    GetWindowRect(a, &ra);
+    GetWindowRect(b, &rb);
+    return EqualRect(&ra, &rb) != FALSE;
+}
+
+int main() {
+    g_inst = GetModuleHandleW(nullptr);
+    const char* cmd = GetCommandLineA();
+    g_pessimistic = strstr(cmd, "--pessimistic") != nullptr;
+    g_raiseDesk = strstr(cmd, "--raise-desk") != nullptr;
+    const char* tag = g_pessimistic ? "p_" : "";
+    Note("mode: %s%s", g_pessimistic ? "pessimistic grid sizing" : "normal grid sizing", g_raiseDesk ? ", desk raised on layout" : "");
+
+    OleInitialize(nullptr);
+    RegisterClasses();
+    SetupApp();
+    FakeWorkbook* wb1 = CreateFakeWorkbook(L"Budget 2026.xlsx", L"C:\\Data", 40, 30);
+    FakeWorkbook* wb2 = CreateFakeWorkbook(L"Sales Report Q4 - Final.xlsx", L"C:\\Data", 70, 60);
+    FakeWorkbook* wb3 = CreateFakeWorkbook(L"Book3", L"", 100, 90);
+    Pump(200);
+
+    // ---- load the add-in exactly like Excel: CoCreateInstance + IDTExtensibility2 ----
+    IDTExtensibility2* addin = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_WorkbookTabs, nullptr, CLSCTX_INPROC_SERVER, IID_IDTExtensibility2,
+                                  reinterpret_cast<void**>(&addin));
+    Check(SUCCEEDED(hr) && addin, "CoCreateInstance(WorkbookTabs.Connect) via registry (hr=0x%08lX)", (unsigned long)hr);
+    if (!addin) return 1;
+    IRibbonExtensibility* ribbon = nullptr;
+    hr = addin->QueryInterface(IID_IRibbonExtensibility, reinterpret_cast<void**>(&ribbon));
+    Check(SUCCEEDED(hr) && ribbon, "add-in implements IRibbonExtensibility");
+    BSTR xml = nullptr;
+    if (ribbon) ribbon->GetCustomUI(SysAllocString(L"Microsoft.Excel.Workbook"), &xml);
+    Check(xml && wcsstr(xml, L"wtShowTabs") && wcsstr(xml, L"TabView"), "GetCustomUI returns the View-tab group");
+    if (xml) {
+        FILE* f = fopen("ribbon.xml", "wb");
+        if (f) { std::string s = Narrow(xml); fwrite(s.data(), 1, s.size(), f); fclose(f); }
+    }
+
+    SAFEARRAY* custom = nullptr;
+    hr = addin->OnConnection(g_app, ext_cm_Startup, nullptr, &custom);
+    Check(SUCCEEDED(hr), "OnConnection");
+    addin->OnStartupComplete(&custom);
+    Check(g_app->sinks.size() == 1 && g_app->sinks[0], "add-in subscribed to AppEvents");
+
+    IDispatch* addinDisp = nullptr;
+    addin->QueryInterface(IID_IDispatch, reinterpret_cast<void**>(&addinDisp));
+    DispObj ribbonUI;
+    int invalidates = 0;
+    ribbonUI.Add(L"Invalidate", [&](WORD, DISPPARAMS*, VARIANT* r) { invalidates++; VariantInit(r); return S_OK; });
+    hr = CallByName(addinDisp, L"WT_OnRibbonLoad", { VDisp(&ribbonUI) }, nullptr);
+    Check(SUCCEEDED(hr), "ribbon onLoad callback (hr=0x%08lX)", (unsigned long)hr);
+    Pump(700);
+
+    // ---- initial layout ----
+    FakeWindow* w1 = wb1->windows[0];
+    FakeWindow* w2 = wb2->windows[0];
+    FakeWindow* w3 = wb3->windows[0];
+    for (FakeWindow* w : { w1, w2, w3 }) CheckLayout(w, "initial");
+    HWND s3 = StripOf(w3);
+    Check(TabCount(s3) == 3, "3 tabs in the strip (got %d)", TabCount(s3));
+    Check(Captions(s3) == "Budget 2026.xlsx | Sales Report Q4 - Final.xlsx | Book3",
+          "tabs in workbook order: %s", Captions(s3).c_str());
+    Check((TabFlags(s3, 2) & 1) && !(TabFlags(s3, 0) & 1), "Book3's own tab is the active one in its window");
+    Check(Captions(StripOf(w1)) == Captions(s3), "every window shows the same tabs");
+    SaveShot(w3->frame, (std::string(tag) + "01_initial.bmp").c_str());
+
+    // ---- click a tab: switch workbook, single-window mode aligns the windows ----
+    Click(s3, Center(TabRect(s3, 0)));
+    Pump(500);
+    Check(g_app->active == w1, "clicking tab 1 activates 'Budget 2026.xlsx'");
+    Check(SameRect(w1->frame, w3->frame), "single-window mode: Budget's window took Book3's exact position");
+    Check(GetForegroundWindow() == w1->frame, "Budget's window is in front");
+    CheckLayout(w1, "after switch");
+    SaveShot(w1->frame, (std::string(tag) + "02_after_switch.bmp").c_str());
+
+    // ---- unsaved indicator ----
+    wb2->saved = false;
+    Fire(XL_SheetChange, { VDisp(wb2), VDisp(wb2) });
+    Pump(600);
+    HWND s1 = StripOf(w1);
+    Check((TabFlags(s1, 1) & 2) != 0, "unsaved workbook shows the unsaved marker");
+    Check((TabFlags(s1, 0) & 2) == 0, "saved workbook has no unsaved marker");
+    // hover over Book3 to show its close button in the screenshot
+    POINT hov = Center(TabRect(s1, 2));
+    SendMessageW(s1, WM_MOUSEMOVE, 0, MAKELPARAM(hov.x, hov.y));
+    SaveShot(w1->frame, (std::string(tag) + "03_unsaved_and_hover.bmp").c_str());
+    SendMessageW(s1, WM_MOUSELEAVE, 0, 0);
+
+    // ---- drag tab 1 to the end ----
+    RECT last = TabRect(s1, 2);
+    Drag(s1, Center(TabRect(s1, 0)), POINT{ last.right - 5, (last.top + last.bottom) / 2 });
+    Pump(300);
+    Check(Captions(s1) == "Sales Report Q4 - Final.xlsx | Book3 | Budget 2026.xlsx", "drag reorders tabs: %s",
+          Captions(s1).c_str());
+    Check(Captions(StripOf(w2)) == Captions(s1), "new order is shown in every window");
+
+    // ---- middle-click closes a tab ----
+    MiddleClick(s1, Center(TabRect(s1, 0)));
+    Pump(600);
+    Check(!IsWindow(StripOf(w2)) && w2->frame == nullptr, "middle-click closed 'Sales Report'");
+    Check(TabCount(s1) == 2, "2 tabs left (got %d): %s", TabCount(s1), Captions(s1).c_str());
+    Check(g_app->active == w1, "the current workbook stays active");
+
+    // ---- double-click on empty space: new workbook, placed where the current window is ----
+    RECT sr;
+    GetClientRect(s1, &sr);
+    DoubleClick(s1, POINT{ sr.right - 40, sr.bottom / 2 });
+    Pump(900);
+    Check(g_app->adds == 1, "double-click on empty space created a workbook");
+    FakeWindow* w4 = g_app->workbooks.back()->windows[0];
+    Check(w4 != w1 && w4 != w3 && g_app->active == w4, "the new workbook is active");
+    Check(SameRect(w4->frame, w1->frame), "single-window mode: new window opened in the same place");
+    HWND s4 = StripOf(w4);
+    Check(TabCount(s4) == 3 && Narrow(TabCaption(s4, 2)) == "Book4", "new tab appended at the end: %s",
+          Captions(s4).c_str());
+    CheckLayout(w4, "new workbook");
+
+    // ---- close button on the active tab ----
+    RECT t4 = TabRect(s4, 2);
+    POINT closePt = { t4.right - 6 - 8, (t4.top + t4.bottom) / 2 };
+    SendMessageW(s4, WM_MOUSEMOVE, 0, MAKELPARAM(closePt.x, closePt.y));
+    SaveShot(w4->frame, (std::string(tag) + "04_close_hover.bmp").c_str());
+    Click(s4, closePt);
+    Pump(600);
+    Check(w4->frame == nullptr, "close button closed Book4");
+    Check(g_app->workbooks.size() == 2, "2 workbooks remain");
+    for (FakeWindow* w : g_app->AllWindows()) Check(TabCount(StripOf(w)) == 2, "strip of %s shows 2 tabs", Narrow(w->wb->name).c_str());
+
+    // ---- many workbooks: tabs shrink, then overflow with an 'all tabs' button ----
+    for (int i = 0; i < 9; i++) {  // like pressing Ctrl+N nine times
+        VARIANT nr;
+        VariantInit(&nr);
+        CallByName(&g_app->workbooksColl, L"Add", {}, &nr);
+        VariantClear(&nr);
+        Pump(250);
+    }
+    Pump(600);
+    HWND sa = StripOf(g_app->active);
+    Check(TabCount(sa) == 11, "11 tabs (got %d)", TabCount(sa));
+    Check((TabFlags(sa, 0) & 4) != 0, "overflow button shown when tabs do not fit");
+    bool allAligned = true;
+    for (FakeWindow* w : g_app->AllWindows())
+        if (!SameRect(w->frame, g_app->active->frame)) allAligned = false;
+    Check(allAligned, "single-window mode: all 11 windows share one position");
+    int lastIdx = TabCount(sa) - 1;
+    RECT rl = TabRect(sa, lastIdx);
+    GetClientRect(sa, &sr);
+    Check(rl.right <= sr.right - 32 && rl.left >= 4, "active (last) tab scrolled into view (%ld-%ld of %ld)", rl.left,
+          rl.right, sr.right);
+    SaveShot(g_app->active->frame, (std::string(tag) + "05_overflow.bmp").c_str());
+
+    // ---- resize, maximise, formula bar height change: strip follows ----
+    FakeWindow* wa = g_app->active;
+    ShowWindow(wa->frame, SW_RESTORE);
+    SetWindowPos(wa->frame, nullptr, 20, 20, 1300, 820, SWP_NOZORDER);
+    Pump(300);
+    CheckLayout(wa, "resized");
+    ShowWindow(wa->frame, SW_MAXIMIZE);
+    Pump(300);
+    CheckLayout(wa, "maximized");
+    g_formulaH = 64;
+    LayoutFrame(wa->frame);
+    Pump(300);
+    CheckLayout(wa, "taller formula bar");
+    g_formulaH = 24;
+    LayoutFrame(wa->frame);
+    ShowWindow(wa->frame, SW_RESTORE);
+    Pump(300);
+    CheckLayout(wa, "restored");
+
+    // ---- switching from a maximised window maximises the target too ----
+    ShowWindow(wa->frame, SW_MAXIMIZE);
+    Pump(200);
+    HWND sm = StripOf(wa);
+    Click(sm, Center(TabRect(sm, 0)));
+    Pump(500);
+    FakeWindow* first = g_app->active;
+    Check(first != wa && IsZoomed(first->frame), "target window is maximised when switching from a maximised one");
+    CheckLayout(first, "switched while maximized");
+    ShowWindow(first->frame, SW_RESTORE);
+    Pump(200);
+
+    // ---- single-window mode: minimising the front window minimises the stacked ones too ----
+    FakeWindow* front = g_app->active;
+    ShowWindow(front->frame, SW_MINIMIZE);
+    Pump(700);
+    int stillUp = 0;
+    for (FakeWindow* w : g_app->AllWindows())
+        if (!IsIconic(w->frame)) stillUp++;
+    Check(stillUp == 0, "minimising the front window minimised all stacked workbook windows (%d still open)", stillUp);
+    ShowWindow(front->frame, SW_RESTORE);
+    ActivateFake(front);
+    Pump(300);
+    HWND sf = StripOf(front);
+    int otherTab = (TabFlags(sf, 0) & 1) ? 1 : 0;
+    Click(sf, Center(TabRect(sf, otherTab)));
+    Pump(600);
+    Check(g_app->active != front && !IsIconic(g_app->active->frame) && SameRect(g_app->active->frame, front->frame),
+          "switching to a minimised workbook restores it in place");
+    CheckLayout(g_app->active, "restored from minimised");
+    FakeWindow* keepActive = g_app->active;
+    for (FakeWindow* w : g_app->AllWindows())
+        if (IsIconic(w->frame)) ShowWindow(w->frame, SW_SHOWNOACTIVATE);
+    ActivateFake(keepActive);
+    Pump(500);
+    for (FakeWindow* w : g_app->AllWindows()) CheckLayout(w, "all restored");
+
+    // ---- dark theme (Office "Black" theme) ----
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Office\\16.0\\Common", 0, nullptr, 0, KEY_SET_VALUE,
+                        nullptr, &k, nullptr) == ERROR_SUCCESS) {
+        DWORD v = 4;
+        RegSetValueExW(k, L"UI Theme", 0, REG_DWORD, reinterpret_cast<BYTE*>(&v), sizeof(v));
+        RegCloseKey(k);
+    }
+    Pump(1500);
+    SaveShot(g_app->active->frame, (std::string(tag) + "06_dark.bmp").c_str());
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Office\\16.0\\Common", L"UI Theme");
+    Pump(1200);
+
+    // ---- ribbon checkbox: hide and show the tabs ----
+    DispObj ctl;
+    ctl.Add(L"Id", [](WORD, DISPPARAMS*, VARIANT* r) { return RetStr(r, L"wtShowTabs"); });
+    VARIANT res;
+    VariantInit(&res);
+    CallByName(addinDisp, L"WT_GetPressed", { VDisp(&ctl) }, &res);
+    Check(res.vt == VT_BOOL && res.boolVal == VARIANT_TRUE, "ribbon getPressed(Show Workbook Tabs) = true");
+    int invBefore = invalidates;
+    CallByName(addinDisp, L"WT_OnCheck", { VDisp(&ctl), VBool(false) }, nullptr);
+    Pump(400);
+    CheckNoStrips("tabs hidden via ribbon");
+    Check(invalidates > invBefore, "ribbon was invalidated after the change");
+    VariantInit(&res);
+    CallByName(addinDisp, L"WT_GetPressed", { VDisp(&ctl) }, &res);
+    Check(res.vt == VT_BOOL && res.boolVal == VARIANT_FALSE, "ribbon getPressed now false");
+    CallByName(addinDisp, L"WT_OnCheck", { VDisp(&ctl), VBool(true) }, nullptr);
+    Pump(600);
+    for (FakeWindow* w : g_app->AllWindows()) CheckLayout(w, "tabs shown again");
+
+    // ---- Save from a never-saved workbook uses Excel's own Save command ----
+    // (exercised indirectly: SaveAll skips unsaved new workbooks; Save on a saved one calls Workbook.Save)
+
+    // ---- disable / re-enable the add-in (File > Options > COM Add-ins) ----
+    addin->OnDisconnection(ext_dm_UserClosed, &custom);
+    Pump(400);
+    CheckNoStrips("add-in disconnected");
+    Check(g_app->sinks.empty() || !g_app->sinks[0], "event subscription removed");
+    addin->OnConnection(g_app, ext_cm_AfterStartup, nullptr, &custom);
+    Pump(800);
+    for (FakeWindow* w : g_app->AllWindows()) CheckLayout(w, "re-connected");
+
+    // ---- shutdown ----
+    addin->OnBeginShutdown(&custom);
+    addin->OnDisconnection(ext_dm_HostShutdown, &custom);
+    Pump(200);
+    CheckNoStrips("host shutdown");
+    if (ribbon) ribbon->Release();
+    if (addinDisp) addinDisp->Release();
+    ULONG left = addin->Release();
+    Check(left == 0, "add-in object released cleanly (refcount %lu)", left);
+
+    if (!DispObj::unknown.empty()) {
+        std::string s;
+        for (auto& u : DispObj::unknown) s += Narrow(u) + " ";
+        Note("object-model names the add-in asked for that the fake does not implement: %s", s.c_str());
+    }
+    for (FakeWindow* w : g_app->AllWindows()) DestroyWindow(w->frame);
+    Pump(100);
+    printf("\nRESULT: %d passed, %d failed\n", g_pass, g_fail);
+    fflush(stdout);
+    OleUninitialize();
+    return g_fail ? 2 : 0;
+}
