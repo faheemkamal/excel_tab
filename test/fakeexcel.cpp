@@ -176,6 +176,7 @@ struct FakeWindow : DispObj {
     DWORD shownAt = 0;
     SIZE sizeAtShow = {};
     int collapsedLayouts = 0;   // how often the frame was laid out without its ribbon
+    bool ribbonOff = false;     // ribbon hidden on purpose (like "Auto-hide Ribbon")
     int sizeEvents = 0;         // WM_SIZE messages received
 };
 struct FakeWorkbook : DispObj {
@@ -243,6 +244,7 @@ static bool g_appVisible = true;      // Application.Visible
 // Simulated Excel quirk: when something other than Excel shows a window again, its ribbon is not
 // laid out (height 0, grid right below the title bar) until the window is really resized later.
 static bool g_flakyRibbon = false;
+static DWORD g_ribbonReadyMs = 0;   // the ribbon can only be laid out this long after the window was shown
 static int g_formulaH = 24;
 
 STDMETHODIMP ConnPoint::GetConnectionPointContainer(IConnectionPointContainer** pp) { *pp = &app->cpc; return S_OK; }
@@ -322,7 +324,7 @@ static void LayoutFrame(HWND frame) {
     if (!w || !w->status) return;
     RECT rc;
     GetClientRect(frame, &rc);
-    const int ribbonH = w->collapsed ? 0 : 96, statusH = 22;
+    const int ribbonH = (w->collapsed || w->ribbonOff) ? 0 : 96, statusH = 22;
     if (w->collapsed) w->collapsedLayouts++;
     int deskTop = ribbonH + g_formulaH;
     int deskBottom = std::max<int>(deskTop, rc.bottom - statusH);
@@ -352,7 +354,7 @@ static LRESULT CALLBACK FrameProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         FakeWindow* w = WindowFromFrame(h);
         if (w) {
             w->sizeEvents++;
-            if (w->collapsed && GetTickCount() - w->shownAt > 100 &&
+            if (w->collapsed && GetTickCount() - w->shownAt > std::max<DWORD>(100, g_ribbonReadyMs) &&
                 (LOWORD(lp) != w->sizeAtShow.cx || HIWORD(lp) != w->sizeAtShow.cy))
                 w->collapsed = false;  // a real resize later on: the ribbon is laid out again
         }
@@ -487,12 +489,12 @@ static LRESULT CALLBACK BandProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         SetBkMode(dc, TRANSPARENT);
         HFONT f = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, L"Segoe UI");
         HGDIOBJ of = SelectObject(dc, f);
-        if (!lstrcmpW(cls, L"FakeRibbon")) {
+        if (!lstrcmpW(cls, L"MsoCommandBarDock")) {
             FillSolid(dc, r, RGB(250, 250, 250));
             FillSolid(dc, { 0, 0, r.right, 30 }, RGB(16, 124, 65));
             SetTextColor(dc, RGB(255, 255, 255));
             wchar_t t[128];
-            GetWindowTextW(h, t, 128);
+            GetWindowTextW(GetParent(h), t, 128);
             std::wstring title = std::wstring(t) + L" - Fake Excel (test harness)";
             RECT tr = { 10, 0, r.right, 30 };
             DrawTextW(dc, title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -522,7 +524,7 @@ static LRESULT CALLBACK BandProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
 static void RegisterClasses() {
     struct { const wchar_t* name; WNDPROC proc; } cls[] = {
         { L"XLMAIN", FrameProc }, { L"XLDESK", DeskProc }, { L"EXCEL7", GridProc },
-        { L"FakeRibbon", BandProc }, { L"FakeFormula", BandProc }, { L"FakeStatus", BandProc } };
+        { L"MsoCommandBarDock", BandProc }, { L"FakeFormula", BandProc }, { L"FakeStatus", BandProc } };
     for (auto& c : cls) {
         WNDCLASSEXW wc = {};
         wc.cbSize = sizeof(wc);
@@ -597,7 +599,7 @@ static FakeWorkbook* CreateFakeWorkbook(const std::wstring& name, const std::wst
     wb->windows.push_back(win);
     win->frame = CreateWindowExW(0, L"XLMAIN", (name + L" - Excel").c_str(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y,
                                  w, h, nullptr, nullptr, g_inst, nullptr);
-    win->ribbon = CreateWindowExW(0, L"FakeRibbon", name.c_str(), WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, win->frame, nullptr, g_inst, nullptr);
+    win->ribbon = CreateWindowExW(0, L"MsoCommandBarDock", L"MsoDockTop", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, win->frame, nullptr, g_inst, nullptr);
     win->formula = CreateWindowExW(0, L"FakeFormula", L"", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, win->frame, nullptr, g_inst, nullptr);
     win->desk = CreateWindowExW(0, L"XLDESK", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, 0, 0, win->frame, nullptr, g_inst, nullptr);
     win->grid = CreateWindowExW(0, L"EXCEL7", name.c_str(), WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, win->desk, nullptr, g_inst, nullptr);
@@ -828,6 +830,15 @@ static int ContentTopOf(FakeWindow* w) {  // where the grid area starts in the w
     POINT p = { r.left, r.top };
     ScreenToClient(w->frame, &p);
     return p.y;
+}
+// Excel lays a window out again without its ribbon (late, without any tab switch).
+static void BreakRibbon(FakeWindow* w) {
+    RECT rc;
+    GetClientRect(w->frame, &rc);
+    w->collapsed = true;
+    w->shownAt = GetTickCount();
+    w->sizeAtShow = { rc.right, rc.bottom };
+    LayoutFrame(w->frame);
 }
 static FakeWindow* FindByName(const std::string& name) {
     for (FakeWindow* w : g_app->AllWindows())
@@ -1141,6 +1152,52 @@ int main() {
         Check(SameRect(rt->frame, rb->frame), "and the window has exactly its old size and place again");
         CheckLayout(rt, "after ribbon refresh");
         g_flakyRibbon = false;
+    }
+
+    // ---- the ribbon goes missing later, without any tab switch: the regular check repairs it ----
+    {
+        FakeWindow* w = g_app->active;
+        int goodTop = ContentTopOf(w);
+        BreakRibbon(w);
+        int brokenTop = ContentTopOf(w);
+        Pump(2500);
+        Check(brokenTop < goodTop && ContentTopOf(w) == goodTop,
+              "a ribbon that goes missing later is repaired too (grid %d -> %d px, expected %d px)", brokenTop,
+              ContentTopOf(w), goodTop);
+    }
+
+    // ---- Excel can only lay the ribbon out after 2.5 s: repairs keep trying until it works ----
+    {
+        g_flakyRibbon = true;
+        g_ribbonReadyMs = 2500;
+        FakeWindow* rb = g_app->active;
+        int goodTop = ContentTopOf(rb);
+        HWND srb = StripOf(rb);
+        Click(srb, Center(TabRect(srb, ActiveTabIndex(srb) == 0 ? 1 : 0)));
+        Pump(6000);
+        FakeWindow* rt = g_app->active;
+        Check(rt != rb && rt->collapsedLayouts > 0 && ContentTopOf(rt) == goodTop,
+              "a ribbon that is only ready after 2.5 s is repaired as well (grid at %d px, expected %d px)",
+              ContentTopOf(rt), goodTop);
+        Check(SameRect(rt->frame, rb->frame), "the window keeps its size and place");
+        g_flakyRibbon = false;
+        g_ribbonReadyMs = 0;
+    }
+
+    // ---- a ribbon hidden on purpose (like Auto-hide Ribbon) is not fought over ----
+    {
+        FakeWindow* w = g_app->active;
+        w->ribbonOff = true;
+        LayoutFrame(w->frame);
+        int before = w->sizeEvents;
+        Pump(8000);
+        int refreshes = (w->sizeEvents - before) / 2;
+        Check(refreshes >= 1 && refreshes <= 5, "a ribbon hidden on purpose gets only a few refresh attempts (%d in 8 s)",
+              refreshes);
+        w->ribbonOff = false;
+        LayoutFrame(w->frame);
+        Pump(1500);
+        CheckLayout(w, "ribbon shown again");
     }
 
     // ---- tab groups: Move to New Window ----

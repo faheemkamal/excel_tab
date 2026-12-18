@@ -235,6 +235,8 @@ void Manager::Stop(bool restoreWindows) {
     layoutTimer_ = false;
     layoutWatch_.clear();
     unnudge_.clear();
+    repairs_.clear();
+    expectedTop_ = 0;
     tabs_.clear();
     pending_.clear();
     groups_.clear();
@@ -463,6 +465,7 @@ void Manager::SyncNow() {
 
     UpdateHosts();
     if (changed) InvalidateStrips(true);
+    CheckRibbons(now);
     syncing_ = false;
 }
 
@@ -672,7 +675,9 @@ void Manager::Snapshot(GroupInfo& g) {
     g.maximized = IsZoomed(w) != FALSE;
     g.hasPlace = true;
     int top = ContentTop(w);
-    if (top > 0 && !IsWatched(w)) g.goodTop = top;
+    int dock = TopDockHeight(w);
+    bool healthy = dock >= 0 ? dock >= Scale(20, DpiForWindow(w)) : !IsWatched(w);
+    if (top > 0 && healthy) g.goodTop = top;
 }
 
 bool Manager::AtPlace(HWND w, const GroupInfo& g) const {
@@ -1005,6 +1010,35 @@ int Manager::ContentTop(HWND frame) {
     return p.y;
 }
 
+// Height of Excel's top command-bar area, which holds the ribbon and the title-bar icons:
+// -1 if the window has no such area (unknown layout), 0 if it is hidden or empty.
+int Manager::TopDockHeight(HWND frame) {
+    HWND dock = FindWindowExW(frame, nullptr, L"MsoCommandBarDock", L"MsoDockTop");
+    if (!dock) return -1;
+    if (!IsWindowVisible(dock)) return 0;
+    RECT r;
+    GetWindowRect(dock, &r);
+    return r.bottom - r.top;
+}
+
+// True if the ribbon of <w> is missing: its command-bar area is empty and the grid starts clearly
+// higher than in a window whose ribbon is there. <refTop> is the grid position in the window shown
+// before (used when the command-bar area cannot be found).
+bool Manager::RibbonMissing(HWND w, int refTop) {
+    int top = ContentTop(w);
+    if (top < 0) return false;
+    UINT dpi = DpiForWindow(w);
+    int dock = TopDockHeight(w);
+    if (dock >= Scale(20, dpi)) {
+        expectedTop_ = top;  // ribbon present: remember where the grid starts
+        return false;
+    }
+    int tolerance = Scale(24, dpi);
+    if (dock < 0) return refTop > 0 && top + tolerance < refTop;
+    int ref = std::max(refTop, expectedTop_);
+    return ref > 0 && top + tolerance < ref;
+}
+
 bool Manager::IsWatched(HWND w) const {
     for (const LayoutWatch& c : layoutWatch_)
         if (c.hwnd == w) return true;
@@ -1012,8 +1046,11 @@ bool Manager::IsWatched(HWND w) const {
 }
 
 void Manager::WatchLayout(HWND w, int refTop) {
-    if (!w || refTop <= 0 || !msgWnd_ || !running_) return;
+    if (!w || !msgWnd_ || !running_) return;
     DWORD now = GetTickCount();
+    // A window shown again starts a fresh repair episode.
+    repairs_.erase(std::remove_if(repairs_.begin(), repairs_.end(), [w](const Repair& r) { return r.hwnd == w; }),
+                   repairs_.end());
     bool found = false;
     for (LayoutWatch& c : layoutWatch_)
         if (c.hwnd == w) {
@@ -1023,7 +1060,11 @@ void Manager::WatchLayout(HWND w, int refTop) {
             found = true;
         }
     if (!found) layoutWatch_.push_back({ w, refTop, now, 0, 0 });
-    if (!layoutTimer_) {
+    EnsureLayoutTimer();
+}
+
+void Manager::EnsureLayoutTimer() {
+    if (!layoutTimer_ && msgWnd_) {
         SetTimer(msgWnd_, TIMER_LAYOUT, 50, nullptr);
         layoutTimer_ = true;
     }
@@ -1040,6 +1081,7 @@ void Manager::Nudge(HWND w) {
     SetWindowPos(w, nullptr, 0, 0, cx - 1, cy - 1, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     placing_ = false;
     unnudge_.push_back({ w, cx, cy, IsZoomed(w) != FALSE, GetTickCount() + 60 });
+    EnsureLayoutTimer();  // CheckLayouts gives the window its size back
 }
 
 void Manager::CheckLayouts() {
@@ -1070,15 +1112,13 @@ void Manager::CheckLayouts() {
             bool nudging = false;
             for (const Unnudge& u : unnudge_)
                 if (u.hwnd == c.hwnd) nudging = true;
-            if (!nudging && IsWindowVisible(c.hwnd) && !IsIconic(c.hwnd)) {
-                int top = ContentTop(c.hwnd);
-                int tolerance = Scale(24, DpiForWindow(c.hwnd));
-                if (top >= 0 && top + tolerance < c.refTop && c.nudges < 3) {
-                    Log(L"The ribbon of window %p was not laid out (grid at %d px, expected %d px): refreshing",
-                        c.hwnd, top, c.refTop);
-                    Nudge(c.hwnd);
-                    ++c.nudges;
-                }
+            if (!nudging && IsWindowVisible(c.hwnd) && !IsIconic(c.hwnd) && c.nudges < 3 &&
+                RibbonMissing(c.hwnd, c.refTop)) {
+                Log(L"The ribbon of window %p was not laid out (grid at %d px, command bar %d px, expected %d px): "
+                    L"refreshing",
+                    c.hwnd, ContentTop(c.hwnd), TopDockHeight(c.hwnd), std::max(c.refTop, expectedTop_));
+                Nudge(c.hwnd);
+                ++c.nudges;
             }
             if (++c.step >= kSteps) drop = true;
         }
@@ -1088,6 +1128,50 @@ void Manager::CheckLayouts() {
     if (layoutWatch_.empty() && unnudge_.empty() && layoutTimer_) {
         KillTimer(msgWnd_, TIMER_LAYOUT);
         layoutTimer_ = false;
+    }
+}
+
+// Runs with every sync (at least once a second): any visible workbook window whose ribbon is
+// missing - whatever the cause, and however late - is refreshed, with growing pauses so a ribbon
+// that is hidden on purpose (e.g. "Auto-hide Ribbon") is not resized over and over.
+void Manager::CheckRibbons(DWORD now) {
+    static const DWORD kPause[] = { 1000, 2000, 4000, 8000, 15000, 30000, 60000 };
+    const int kMaxAttempts = (int)(sizeof(kPause) / sizeof(kPause[0]));
+    repairs_.erase(std::remove_if(repairs_.begin(), repairs_.end(), [](const Repair& r) { return !IsWindow(r.hwnd); }),
+                   repairs_.end());
+    std::vector<HWND> windows;
+    if (Grouping()) {
+        for (const GroupInfo& g : groups_)
+            if (g.shown) windows.push_back(g.shown);
+    } else {
+        for (const TabInfo& t : tabs_) windows.push_back(t.hwnd);
+    }
+    for (HWND w : windows) {
+        if (!IsWindow(w) || !IsWindowVisible(w) || IsIconic(w) || IsWatched(w)) continue;
+        bool nudging = false;
+        for (const Unnudge& u : unnudge_)
+            if (u.hwnd == w) nudging = true;
+        if (nudging) continue;
+        GroupInfo* g = Grouping() ? FindGroup(GroupOf(w)) : nullptr;
+        bool missing = RibbonMissing(w, g ? g->goodTop : 0);
+        auto it = std::find_if(repairs_.begin(), repairs_.end(), [w](const Repair& r) { return r.hwnd == w; });
+        if (!missing) {
+            if (it != repairs_.end()) {
+                if (it->attempts > 0) Log(L"The ribbon of window %p is back (after %d refreshes)", w, it->attempts);
+                repairs_.erase(it);
+            }
+            continue;
+        }
+        if (it == repairs_.end()) {
+            repairs_.push_back({ w, 0, now });
+            it = repairs_.end() - 1;
+        }
+        if (it->attempts >= kMaxAttempts || (LONG)(now - it->nextAt) < 0) continue;
+        Log(L"The ribbon of window %p is missing (grid at %d px, command bar %d px, expected %d px): refreshing (%d)",
+            w, ContentTop(w), TopDockHeight(w), expectedTop_, it->attempts + 1);
+        Nudge(w);
+        it->nextAt = now + kPause[it->attempts];
+        ++it->attempts;
     }
 }
 

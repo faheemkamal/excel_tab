@@ -194,10 +194,15 @@ private:
     // back, which makes Excel lay the ribbon out again.
     struct LayoutWatch { HWND hwnd; int refTop; DWORD start; int step; int nudges; };
     struct Unnudge { HWND hwnd; int cx, cy; bool zoomed; DWORD due; };
+    struct Repair { HWND hwnd; int attempts; DWORD nextAt; };
     static int ContentTop(HWND frame);
+    static int TopDockHeight(HWND frame);
+    bool RibbonMissing(HWND w, int refTop);
     bool IsWatched(HWND w) const;
     void WatchLayout(HWND w, int refTop);
     void CheckLayouts();
+    void CheckRibbons(DWORD now);
+    void EnsureLayoutTimer();
     void Nudge(HWND w);
 
     Disp app_;
@@ -216,6 +221,8 @@ private:
     std::vector<LayoutWatch> layoutWatch_;
     std::vector<Unnudge> unnudge_;
     bool layoutTimer_ = false;
+    std::vector<Repair> repairs_;  // windows whose ribbon is missing, being refreshed with pauses
+    int expectedTop_ = 0;          // where the grid starts in a window whose ribbon is there
     std::vector<std::pair<HWND, int>> createdIn_;    // new window -> group it was created for
     std::vector<std::pair<HWND, int>> attachFailures_;
     std::vector<std::pair<HWND, std::vector<DWORD>>> hideLog_;  // to detect fighting with Excel

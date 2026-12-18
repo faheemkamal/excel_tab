@@ -20,7 +20,7 @@ It is a small native add-in (two DLLs, about 300 KB each, no .NET or other runti
 
 ## Install
 
-1. Download `release/WorkbookTabs-1.1.1.zip` from this repository and **extract it**
+1. Download `release/WorkbookTabs-1.1.2.zip` from this repository and **extract it**
    (right-click → *Extract All…*).
 2. Close Excel.
 3. Double-click **`Install.cmd`** in the extracted folder.
@@ -101,12 +101,13 @@ workbook window again.
 
 **The ribbon / title bar icons are missing in a window** (the formula bar sits right under the
 title): Excel sometimes does not lay out the ribbon of a window that another program showed or
-maximised. Since version 1.1.1 the add-in notices this within a second and makes Excel redo the
-layout (it resizes the window by one pixel and back - the same trick Microsoft suggests for Excel's
-ribbon drawing problems); the log file then has a line "The ribbon of window ... was not laid
-out ... refreshing". If it ever stays missing, resizing or maximising the window fixes it, and
-switching single-window mode off avoids hiding and re-showing windows altogether - please send
-the log file in that case.
+maximised. The add-in checks every visible workbook window about once a second; when the ribbon
+is missing it makes Excel redo the layout (it resizes the window by one pixel and back - the same
+trick Microsoft suggests for Excel's ribbon drawing problems) and keeps retrying, with growing
+pauses, if Excel needs longer before the ribbon can be shown. The log file then has lines like
+"The ribbon of window ... is missing ... refreshing" and "... is back". If it ever stays missing,
+resizing or maximising the window fixes it, and switching single-window mode off avoids hiding and
+re-showing windows altogether - please send the log file in that case.
 
 **Ctrl+Alt+Left / Right does nothing**: finish editing the cell first (Enter or Esc); tabs do
 not switch while a cell is being edited. On some PCs the graphics driver uses Ctrl+Alt+arrow
@@ -149,7 +150,7 @@ Windows with [MSYS2](https://www.msys2.org/) (`pacman -S mingw-w64-x86_64-gcc mi
 
 ```bash
 ./build.sh      # -> build/x64/WorkbookTabs64.dll and build/x86/WorkbookTabs32.dll
-./package.sh    # -> release/WorkbookTabs-1.1.1.zip (DLLs + installer)
+./package.sh    # -> release/WorkbookTabs-1.1.2.zip (DLLs + installer)
 ```
 
 ### Tests
@@ -161,10 +162,11 @@ point. It loads the real DLL through COM (`CoCreateInstance` → `OnConnection`)
 does, then clicks, drags, closes, creates, resizes, maximises, minimises, splits and merges
 windows, presses Ctrl+Alt+arrow keys (as real keyboard input), simulates Excel activating,
 showing and moving windows by itself, simulates Excel leaving a window's ribbon un-laid-out
-after it is shown again, and checks the results. It also runs in a "pessimistic"
+(right after a window is shown again, much later, or until Excel is ready after a delay, plus a
+ribbon hidden on purpose that must be left alone), and checks the results. It also runs in a "pessimistic"
 mode where the host ignores the reserved band when sizing the grid. `test/run-wine-tests.sh`
 runs everything under Wine on Linux.
 
-Current result: **283 of 283 checks pass** for both the 64-bit and the 32-bit DLL, in both modes.
+Current result: **293 of 293 checks pass** for both the 64-bit and the 32-bit DLL, in both modes.
 The harness models Excel's documented window structure and object model; it is not Excel itself,
 so please report anything that behaves differently in real Excel (with the log file).

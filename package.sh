@@ -4,7 +4,7 @@
 #   WorkbookTabs/files/WorkbookTabs64.dll, WorkbookTabs32.dll, Install.ps1, Uninstall.ps1
 set -euo pipefail
 cd "$(dirname "$0")"
-VERSION=1.1.1
+VERSION=1.1.2
 
 ./build.sh
 
