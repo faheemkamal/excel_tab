@@ -142,6 +142,7 @@ private:
         RECT rect = {};
         bool maximized = false;
         bool hasPlace = false;
+        int goodTop = 0;               // where the grid area starts in a healthy window (ribbon laid out)
         HWND settleHwnd = nullptr;     // a new window Excel may still move: keep it in place
         DWORD settleUntil = 0;
         int settleTries = 0;
@@ -187,6 +188,18 @@ private:
     void MoveTabToGroup(HWND t, int dst);
     void MergeAll(HWND into);
 
+    // Excel sometimes does not lay out the ribbon of a window that is shown again (or maximised
+    // while it is still being created): the grid then starts right below the title bar. Windows
+    // the add-in shows are watched for a moment and, if that happens, resized by one pixel and
+    // back, which makes Excel lay the ribbon out again.
+    struct LayoutWatch { HWND hwnd; int refTop; DWORD start; int step; int nudges; };
+    struct Unnudge { HWND hwnd; int cx, cy; bool zoomed; DWORD due; };
+    static int ContentTop(HWND frame);
+    bool IsWatched(HWND w) const;
+    void WatchLayout(HWND w, int refTop);
+    void CheckLayouts();
+    void Nudge(HWND w);
+
     Disp app_;
     IConnectionPoint* cp_ = nullptr;
     DWORD cookie_ = 0;
@@ -200,6 +213,9 @@ private:
     std::vector<GroupInfo> groups_;
     std::vector<HWND> hidden_;                       // windows hidden by us
     std::vector<Recent> recent_;                     // windows that appeared a moment ago
+    std::vector<LayoutWatch> layoutWatch_;
+    std::vector<Unnudge> unnudge_;
+    bool layoutTimer_ = false;
     std::vector<std::pair<HWND, int>> createdIn_;    // new window -> group it was created for
     std::vector<std::pair<HWND, int>> attachFailures_;
     std::vector<std::pair<HWND, std::vector<DWORD>>> hideLog_;  // to detect fighting with Excel

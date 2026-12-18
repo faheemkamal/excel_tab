@@ -1,4 +1,4 @@
-Workbook Tabs for Excel 1.1.0
+Workbook Tabs for Excel 1.1.1
 =============================
 
 Tabs for your open workbooks in Excel for Windows (Excel 2013 - Microsoft 365,
@@ -34,6 +34,11 @@ ONE WINDOW, AND TAB GROUPS (single-window mode, on by default)
   Want two workbooks side by side? Right-click a tab > Move to New Window.
   Right-click > Move to Window adds a tab to another window;
   Merge All Windows Into This One brings everything back together.
+
+RIBBON MISSING IN A WINDOW?
+  Excel sometimes forgets to lay out the ribbon of a window that was shown again;
+  the add-in notices and fixes this within a second. If it ever stays missing,
+  resize or maximise the window, and please send the log file (path below).
 
 NO TABS?
   Excel > File > Options > Add-ins > Manage: COM Add-ins > Go...

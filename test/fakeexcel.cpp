@@ -172,6 +172,11 @@ struct FakeWindow : DispObj {
     HWND frame = nullptr, ribbon = nullptr, formula = nullptr, desk = nullptr, grid = nullptr, status = nullptr;
     FakeWorkbook* wb = nullptr;
     bool visible = true;
+    bool collapsed = false;     // simulated ribbon not laid out
+    DWORD shownAt = 0;
+    SIZE sizeAtShow = {};
+    int collapsedLayouts = 0;   // how often the frame was laid out without its ribbon
+    int sizeEvents = 0;         // WM_SIZE messages received
 };
 struct FakeWorkbook : DispObj {
     std::wstring name, path;
@@ -235,6 +240,9 @@ static bool g_pessimistic = false, g_raiseDesk = false;
 static bool g_ready = true;           // Application.Ready (false = a cell is being edited)
 static bool g_moveNewWindows = false; // Excel moves a freshly opened window a moment later
 static bool g_appVisible = true;      // Application.Visible
+// Simulated Excel quirk: when something other than Excel shows a window again, its ribbon is not
+// laid out (height 0, grid right below the title bar) until the window is really resized later.
+static bool g_flakyRibbon = false;
 static int g_formulaH = 24;
 
 STDMETHODIMP ConnPoint::GetConnectionPointContainer(IConnectionPointContainer** pp) { *pp = &app->cpc; return S_OK; }
@@ -314,7 +322,8 @@ static void LayoutFrame(HWND frame) {
     if (!w || !w->status) return;
     RECT rc;
     GetClientRect(frame, &rc);
-    const int ribbonH = 96, statusH = 22;
+    const int ribbonH = w->collapsed ? 0 : 96, statusH = 22;
+    if (w->collapsed) w->collapsedLayouts++;
     int deskTop = ribbonH + g_formulaH;
     int deskBottom = std::max<int>(deskTop, rc.bottom - statusH);
     HDWP dwp = BeginDeferWindowPos(4);
@@ -339,7 +348,31 @@ static void FillSolid(HDC dc, RECT r, COLORREF c) {
 
 static LRESULT CALLBACK FrameProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
-    case WM_SIZE:
+    case WM_SIZE: {
+        FakeWindow* w = WindowFromFrame(h);
+        if (w) {
+            w->sizeEvents++;
+            if (w->collapsed && GetTickCount() - w->shownAt > 100 &&
+                (LOWORD(lp) != w->sizeAtShow.cx || HIWORD(lp) != w->sizeAtShow.cy))
+                w->collapsed = false;  // a real resize later on: the ribbon is laid out again
+        }
+        LayoutFrame(h);
+        return 0;
+    }
+    case WM_SHOWWINDOW:
+        if (wp && g_flakyRibbon) {
+            FakeWindow* w = WindowFromFrame(h);
+            if (w) {
+                RECT rc;
+                GetClientRect(h, &rc);
+                w->collapsed = true;
+                w->shownAt = GetTickCount();
+                w->sizeAtShow = { rc.right, rc.bottom };
+                PostMessageW(h, WM_APP + 8, 0, 0);  // Excel lays the window out without its ribbon
+            }
+        }
+        break;
+    case WM_APP + 8:
         LayoutFrame(h);
         return 0;
     case WM_ACTIVATE:
@@ -789,6 +822,13 @@ static void SendHotkey(WORD vk) {  // Ctrl+Alt+<vk>, as real keyboard input
     }
     SendInput(6, in, sizeof(INPUT));
 }
+static int ContentTopOf(FakeWindow* w) {  // where the grid area starts in the window's client area
+    RECT r;
+    GetWindowRect(w->desk, &r);
+    POINT p = { r.left, r.top };
+    ScreenToClient(w->frame, &p);
+    return p.y;
+}
 static FakeWindow* FindByName(const std::string& name) {
     for (FakeWindow* w : g_app->AllWindows())
         if (Narrow(w->wb->name) == name) return w;
@@ -1071,6 +1111,36 @@ int main() {
               "front %ld,%ld-%ld,%ld zoomed=%d, %d visible, same=%d)",
               a.left, a.top, a.right, a.bottom, (int)IsZoomed(g_app->active->frame), b.left, b.top, b.right, b.bottom,
               (int)IsZoomed(front->frame), VisibleFrames(), (int)(g_app->active == front));
+    }
+
+    // ---- healthy windows are left alone: no refresh after a normal switch ----
+    {
+        FakeWindow* from = g_app->active;
+        HWND sh = StripOf(from);
+        Click(sh, Center(TabRect(sh, ActiveTabIndex(sh) == 0 ? 1 : 0)));
+        Pump(150);
+        FakeWindow* to = g_app->active;
+        int before = to->sizeEvents;
+        Pump(2800);
+        Check(to != from && to->sizeEvents == before, "a window shown normally is not resized afterwards (%d extra resizes)",
+              to->sizeEvents - before);
+    }
+
+    // ---- Excel does not lay out the ribbon of a window shown again: the add-in fixes it ----
+    {
+        g_flakyRibbon = true;
+        FakeWindow* rb = g_app->active;
+        int goodTop = ContentTopOf(rb);
+        HWND srb = StripOf(rb);
+        Click(srb, Center(TabRect(srb, ActiveTabIndex(srb) == 0 ? 1 : 0)));
+        Pump(1500);
+        FakeWindow* rt = g_app->active;
+        Check(rt != rb && rt->collapsedLayouts > 0, "simulated Excel quirk: the window was first laid out without its ribbon");
+        Check(ContentTopOf(rt) == goodTop, "the add-in made Excel lay the ribbon out again (grid at %d px, expected %d px)",
+              ContentTopOf(rt), goodTop);
+        Check(SameRect(rt->frame, rb->frame), "and the window has exactly its old size and place again");
+        CheckLayout(rt, "after ribbon refresh");
+        g_flakyRibbon = false;
     }
 
     // ---- tab groups: Move to New Window ----

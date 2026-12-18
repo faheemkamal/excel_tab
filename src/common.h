@@ -40,7 +40,7 @@
 #define WT_NAME     L"Workbook Tabs for Excel"
 #define WT_PROGID   L"WorkbookTabs.Connect"
 #define WT_REGKEY   L"Software\\WorkbookTabs"
-#define WT_VERSION  L"1.1.0"
+#define WT_VERSION  L"1.1.1"
 #define WT_CLSID_STR L"{CC654D52-4670-4117-97E4-ED048A962179}"
 
 extern HINSTANCE g_hInst;

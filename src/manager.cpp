@@ -8,6 +8,7 @@ namespace {
 const wchar_t kMsgClass[] = L"WorkbookTabsMsgWnd";
 const UINT_PTR TIMER_SYNC = 1;
 const UINT_PTR TIMER_POLL = 2;
+const UINT_PTR TIMER_LAYOUT = 3;
 const UINT WM_WT_RUNCMDS = WM_APP + 1;
 const UINT WM_WT_CLEANUP = WM_APP + 2;
 const DWORD kRecentMs = 1500;   // a new window may stay on screen this long before it is activated
@@ -225,11 +226,15 @@ void Manager::Stop(bool restoreWindows) {
     if (msgWnd_) {
         KillTimer(msgWnd_, TIMER_SYNC);
         KillTimer(msgWnd_, TIMER_POLL);
+        KillTimer(msgWnd_, TIMER_LAYOUT);
         SetWindowLongPtrW(msgWnd_, GWLP_USERDATA, 0);
         DestroyWindow(msgWnd_);
         msgWnd_ = nullptr;
     }
     syncTimer_ = false;
+    layoutTimer_ = false;
+    layoutWatch_.clear();
+    unnudge_.clear();
     tabs_.clear();
     pending_.clear();
     groups_.clear();
@@ -298,6 +303,10 @@ LRESULT CALLBACK Manager::MsgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (wp == TIMER_POLL) {
                     m->CheckTheme();
                     m->SyncNow();
+                    return 0;
+                }
+                if (wp == TIMER_LAYOUT) {
+                    m->CheckLayouts();
                     return 0;
                 }
                 break;
@@ -662,6 +671,8 @@ void Manager::Snapshot(GroupInfo& g) {
     GetWindowRect(w, &g.rect);
     g.maximized = IsZoomed(w) != FALSE;
     g.hasPlace = true;
+    int top = ContentTop(w);
+    if (top > 0 && !IsWatched(w)) g.goodTop = top;
 }
 
 bool Manager::AtPlace(HWND w, const GroupInfo& g) const {
@@ -710,6 +721,7 @@ void Manager::PlaceAndShow(HWND w, const GroupInfo& g) {
     }
     placing_ = false;
     hidden_.erase(std::remove(hidden_.begin(), hidden_.end(), w), hidden_.end());
+    WatchLayout(w, g.goodTop);
 }
 
 // Shows a hidden window of a group without activating it (used while Excel closes a window).
@@ -728,6 +740,7 @@ void Manager::ShowNoActivate(HWND w, const GroupInfo& g) {
             gg->settleUntil = GetTickCount() + kSettleMs;
             gg->settleTries = 0;
         }
+        WatchLayout(w, gg->goodTop);
     }
 }
 
@@ -765,6 +778,7 @@ void Manager::SwitchShown(GroupInfo& g, HWND target) {
     GroupInfo* gg = FindGroup(gid);
     if (!gg) return;
     gg->shown = target;
+    if (prev != target) WatchLayout(target, gg->goodTop);
     if (prev && prev != target && IsWindow(prev) && GroupOf(prev) == gid) HideWindow(prev);
 }
 
@@ -924,6 +938,7 @@ void Manager::SplitTab(HWND t) {
     gn->rect = r;
     gn->maximized = false;
     gn->hasPlace = true;
+    gn->goodTop = ref.goodTop;
     gn->shown = t;
     PlaceAndShow(t, *gn);
     if ((gn = FindGroup(gid))) Snapshot(*gn);
@@ -973,6 +988,107 @@ void Manager::MergeAll(HWND into) {
     if (GetActiveWindow() != keep) ActivateViaExcel(keep);
     InvalidateStrips(true);
     ScheduleSync(30);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ribbon layout watch
+
+// Where the grid area (XLDESK) starts, in the window's client coordinates. Below the title bar,
+// the ribbon and the formula bar in a healthy window; much higher when the ribbon is missing.
+int Manager::ContentTop(HWND frame) {
+    HWND desk = Host::FindDesk(frame);
+    if (!desk || !IsWindowVisible(desk)) return -1;
+    RECT r;
+    GetWindowRect(desk, &r);
+    POINT p = { r.left, r.top };
+    ScreenToClient(frame, &p);
+    return p.y;
+}
+
+bool Manager::IsWatched(HWND w) const {
+    for (const LayoutWatch& c : layoutWatch_)
+        if (c.hwnd == w) return true;
+    return false;
+}
+
+void Manager::WatchLayout(HWND w, int refTop) {
+    if (!w || refTop <= 0 || !msgWnd_ || !running_) return;
+    DWORD now = GetTickCount();
+    bool found = false;
+    for (LayoutWatch& c : layoutWatch_)
+        if (c.hwnd == w) {
+            c.refTop = refTop;
+            c.start = now;
+            c.step = 0;
+            found = true;
+        }
+    if (!found) layoutWatch_.push_back({ w, refTop, now, 0, 0 });
+    if (!layoutTimer_) {
+        SetTimer(msgWnd_, TIMER_LAYOUT, 50, nullptr);
+        layoutTimer_ = true;
+    }
+}
+
+// One pixel smaller now, back to the old size a moment later (see CheckLayouts): Excel lays
+// the window out again, including the ribbon.
+void Manager::Nudge(HWND w) {
+    RECT r;
+    GetWindowRect(w, &r);
+    int cx = r.right - r.left, cy = r.bottom - r.top;
+    if (cx < 50 || cy < 50) return;
+    placing_ = true;
+    SetWindowPos(w, nullptr, 0, 0, cx - 1, cy - 1, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    placing_ = false;
+    unnudge_.push_back({ w, cx, cy, IsZoomed(w) != FALSE, GetTickCount() + 60 });
+}
+
+void Manager::CheckLayouts() {
+    DWORD now = GetTickCount();
+    // Finish nudges: give the windows their size back (unless something else changed it meanwhile).
+    for (size_t i = 0; i < unnudge_.size();) {
+        Unnudge& u = unnudge_[i];
+        if ((LONG)(now - u.due) < 0) { ++i; continue; }
+        if (IsWindow(u.hwnd) && (IsZoomed(u.hwnd) != FALSE) == u.zoomed && !IsIconic(u.hwnd)) {
+            RECT r;
+            GetWindowRect(u.hwnd, &r);
+            if (r.right - r.left == u.cx - 1 && r.bottom - r.top == u.cy - 1) {
+                placing_ = true;
+                SetWindowPos(u.hwnd, nullptr, 0, 0, u.cx, u.cy,
+                             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                placing_ = false;
+            }
+        }
+        unnudge_.erase(unnudge_.begin() + i);
+    }
+    // Check watched windows a few times after they were shown.
+    static const DWORD kDue[] = { 150, 500, 1200, 2500 };
+    const int kSteps = (int)(sizeof(kDue) / sizeof(kDue[0]));
+    for (size_t i = 0; i < layoutWatch_.size();) {
+        LayoutWatch& c = layoutWatch_[i];
+        bool drop = !IsWindow(c.hwnd);
+        if (!drop && now - c.start >= kDue[c.step]) {
+            bool nudging = false;
+            for (const Unnudge& u : unnudge_)
+                if (u.hwnd == c.hwnd) nudging = true;
+            if (!nudging && IsWindowVisible(c.hwnd) && !IsIconic(c.hwnd)) {
+                int top = ContentTop(c.hwnd);
+                int tolerance = Scale(24, DpiForWindow(c.hwnd));
+                if (top >= 0 && top + tolerance < c.refTop && c.nudges < 3) {
+                    Log(L"The ribbon of window %p was not laid out (grid at %d px, expected %d px): refreshing",
+                        c.hwnd, top, c.refTop);
+                    Nudge(c.hwnd);
+                    ++c.nudges;
+                }
+            }
+            if (++c.step >= kSteps) drop = true;
+        }
+        if (drop) layoutWatch_.erase(layoutWatch_.begin() + i);
+        else ++i;
+    }
+    if (layoutWatch_.empty() && unnudge_.empty() && layoutTimer_) {
+        KillTimer(msgWnd_, TIMER_LAYOUT);
+        layoutTimer_ = false;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1059,7 +1175,11 @@ void Manager::SetOption(int cmd, bool v) {
     }
     g_settings.Save();
     if (!Grouping()) {  // every workbook window becomes a normal, independent window again
+        int ref = 0;
+        for (const GroupInfo& g : groups_) ref = std::max(ref, g.goodTop);
+        std::vector<HWND> back = hidden_;
         ShowAllHidden();
+        for (HWND h : back) WatchLayout(h, ref);
         groups_.clear();
         for (TabInfo& t : tabs_) t.group = 0;
     }
