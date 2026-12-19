@@ -47,6 +47,9 @@ for bits in 64 32; do
     KEY='HKLM\Software\Classes\CLSID\{CC654D52-4670-4117-97E4-ED048A962179}\InprocServer32'
     "$WINE" reg add "$KEY" /ve /d "$(winpath "$DLL")" /f >/dev/null
     "$WINE" reg add "$KEY" /v ThreadingModel /d Apartment /f >/dev/null
+    # The first run starts without what an earlier run learned (Excel draws its own title bars);
+    # the second one starts with it.
+    "$WINE" reg delete 'HKCU\Software\WorkbookTabs' /v OfficeTitleBarSeen /f >/dev/null 2>&1 || true
     for mode in normal pessimistic; do
         args=(); [ "$mode" = pessimistic ] && args=(--pessimistic --raise-desk)
         out="$WORK/result-$bits-$mode.txt"

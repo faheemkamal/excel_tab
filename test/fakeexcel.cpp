@@ -25,6 +25,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
 #include <functional>
 #include <string>
 #include <vector>
@@ -57,7 +58,7 @@ enum : DISPID {
 #define WM_WT_TEST_CMD (WM_APP + 0x54)
 #define WM_WT_TEST_GROUP (WM_APP + 0x55)
 // add-in command ids used by the tests (src/manager.h)
-enum { CMD_GROUP_NEW = 11, CMD_GROUP_MOVE = 12, CMD_GROUP_MERGE = 13 };
+enum { CMD_GROUP_NEW = 11, CMD_GROUP_MOVE = 12, CMD_GROUP_MERGE = 13, CMD_RESTORE_RIBBON = 25 };
 
 // ---- test bookkeeping ----
 static int g_pass = 0, g_fail = 0;
@@ -163,6 +164,15 @@ static long ArgLong(DISPPARAMS* p, UINT i) {
     if (SUCCEEDED(VariantChangeType(&t, &p->rgvarg[p->cArgs - 1 - i], 0, VT_I4))) v = t.lVal;
     return v;
 }
+static std::wstring ArgStr(DISPPARAMS* p, UINT i) {
+    if (!p || i >= p->cArgs) return L"";
+    VARIANT t;
+    VariantInit(&t);
+    std::wstring s;
+    if (SUCCEEDED(VariantChangeType(&t, &p->rgvarg[p->cArgs - 1 - i], 0, VT_BSTR)) && t.bstrVal) s = t.bstrVal;
+    VariantClear(&t);
+    return s;
+}
 static VARIANT VDisp(IDispatch* d) { VARIANT v; VariantInit(&v); v.vt = VT_DISPATCH; v.pdispVal = d; return v; }
 static VARIANT VBool(bool b) { VARIANT v; VariantInit(&v); v.vt = VT_BOOL; v.boolVal = b ? VARIANT_TRUE : VARIANT_FALSE; return v; }
 
@@ -178,6 +188,14 @@ struct FakeWindow : DispObj {
     int collapsedLayouts = 0;   // how often the frame was laid out without its ribbon
     bool ribbonOff = false;     // ribbon hidden on purpose (like "Auto-hide Ribbon")
     int sizeEvents = 0;         // WM_SIZE messages received
+    // Like Office 2013+, the window draws its own title bar as part of the ribbon. Without it,
+    // Windows' plain title bar is shown and the ribbon is missing.
+    bool titleBar = true;
+    bool building = false;      // Excel is still setting the window up; it shows it when ready
+    bool shownEarly = false;    // something else showed it before Excel did
+    bool xlmHidden = false;     // Excel's own state says "ribbon hidden" (SHOW.TOOLBAR FALSE)
+    bool wasHidden = false;     // hidden since it was last shown
+    int hides = 0;              // WM_SHOWWINDOW(FALSE) received
 };
 struct FakeWorkbook : DispObj {
     std::wstring name, path;
@@ -217,7 +235,7 @@ struct FakeApp : DispObj {
     std::vector<FakeWorkbook*> workbooks;
     std::vector<FakeWindow*> closed;
     FakeWindow* active = nullptr;
-    DispObj workbooksColl, windowsColl, commandBars;
+    DispObj workbooksColl, windowsColl, commandBars, ribbonBar;
     std::vector<IDispatch*> sinks;
     ConnPoint cp;
     ConnPointContainer cpc;
@@ -246,6 +264,10 @@ static bool g_appVisible = true;      // Application.Visible
 static bool g_flakyRibbon = false;
 static DWORD g_ribbonReadyMs = 0;   // the ribbon can only be laid out this long after the window was shown
 static int g_formulaH = 24;
+static DWORD g_buildMs = 150;       // how long Excel takes to set up a new window before showing it
+static bool g_excelShowing = false; // Excel itself is showing a window right now
+static bool g_reshowFixes = true;   // a window without its title bar gets it back when shown again
+static int g_xlmGets = 0, g_xlmShows = 0;
 
 STDMETHODIMP ConnPoint::GetConnectionPointContainer(IConnectionPointContainer** pp) { *pp = &app->cpc; return S_OK; }
 STDMETHODIMP ConnPoint::Advise(IUnknown* sink, DWORD* cookie) {
@@ -324,7 +346,7 @@ static void LayoutFrame(HWND frame) {
     if (!w || !w->status) return;
     RECT rc;
     GetClientRect(frame, &rc);
-    const int ribbonH = (w->collapsed || w->ribbonOff) ? 0 : 96, statusH = 22;
+    const int ribbonH = (w->collapsed || w->ribbonOff || !w->titleBar) ? 0 : 96, statusH = 22;
     if (w->collapsed) w->collapsedLayouts++;
     int deskTop = ribbonH + g_formulaH;
     int deskBottom = std::max<int>(deskTop, rc.bottom - statusH);
@@ -342,6 +364,23 @@ static void LayoutFrame(HWND frame) {
     }
 }
 
+static void FrameChanged(HWND frame) {
+    SetWindowPos(frame, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+// The window loses Office's title bar and its ribbon: Windows draws a plain title bar.
+static void DetachTitleBar(FakeWindow* w) {
+    w->titleBar = false;
+    ShowWindow(w->ribbon, SW_HIDE);
+    FrameChanged(w->frame);
+    LayoutFrame(w->frame);
+}
+static void AttachTitleBar(FakeWindow* w) {
+    w->titleBar = true;
+    ShowWindow(w->ribbon, SW_SHOWNA);
+    FrameChanged(w->frame);
+    LayoutFrame(w->frame);
+}
+
 static void FillSolid(HDC dc, RECT r, COLORREF c) {
     HBRUSH b = CreateSolidBrush(c);
     FillRect(dc, &r, b);
@@ -350,6 +389,18 @@ static void FillSolid(HDC dc, RECT r, COLORREF c) {
 
 static LRESULT CALLBACK FrameProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
+    case WM_NCCALCSIZE:
+        if (wp) {
+            FakeWindow* w = WindowFromFrame(h);
+            if (w && w->titleBar) {  // the title bar is drawn inside the client area (by the ribbon)
+                NCCALCSIZE_PARAMS* p = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
+                LONG top = p->rgrc[0].top;
+                LRESULT r = DefWindowProcW(h, m, wp, lp);
+                p->rgrc[0].top = top + (IsZoomed(h) ? GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER) : 0);
+                return r;
+            }
+        }
+        break;
     case WM_SIZE: {
         FakeWindow* w = WindowFromFrame(h);
         if (w) {
@@ -362,6 +413,20 @@ static LRESULT CALLBACK FrameProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_SHOWWINDOW:
+        if (FakeWindow* w = WindowFromFrame(h)) {
+            if (!wp) {
+                w->hides++;
+                w->wasHidden = true;
+            } else if (w->building && !g_excelShowing) {
+                // Shown before Excel has set it up: it never gets its ribbon and title bar.
+                w->shownEarly = true;
+                PostMessageW(h, WM_APP + 10, 0, 0);
+            } else if (w->wasHidden) {
+                w->wasHidden = false;
+                if (!w->titleBar && !w->xlmHidden && g_reshowFixes && !w->building)
+                    PostMessageW(h, WM_APP + 9, 0, 0);  // shown again: Excel sets the ribbon up again
+            }
+        }
         if (wp && g_flakyRibbon) {
             FakeWindow* w = WindowFromFrame(h);
             if (w) {
@@ -377,6 +442,13 @@ static LRESULT CALLBACK FrameProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_APP + 8:
         LayoutFrame(h);
         return 0;
+    case WM_APP + 9:
+        if (FakeWindow* w = WindowFromFrame(h))
+            if (!w->titleBar && !w->xlmHidden) AttachTitleBar(w);
+        return 0;
+    case WM_APP + 10:
+        if (FakeWindow* w = WindowFromFrame(h)) DetachTitleBar(w);
+        return 0;
     case WM_ACTIVATE:
         if (LOWORD(wp) != WA_INACTIVE) {
             FakeWindow* w = WindowFromFrame(h);
@@ -387,6 +459,22 @@ static LRESULT CALLBACK FrameProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_TIMER:
+        if (wp == 78) {  // Excel has set the new window up: it shows and activates it
+            KillTimer(h, 78);
+            FakeWindow* w = WindowFromFrame(h);
+            if (w && w->building) {
+                w->building = false;
+                if (!IsWindowVisible(h)) {
+                    g_excelShowing = true;
+                    ShowWindow(h, SW_SHOWNORMAL);
+                    g_excelShowing = false;
+                }
+                UpdateWindow(h);
+                g_app->active = nullptr;
+                ActivateFake(w);
+            }
+            return 0;
+        }
         if (wp == 77) {  // simulate Excel applying a stored window position shortly after opening
             KillTimer(h, 77);
             RECT r;
@@ -537,7 +625,7 @@ static void RegisterClasses() {
 }
 
 static FakeWorkbook* CreateFakeWorkbook(const std::wstring& name, const std::wstring& path, int x, int y,
-                                        int w = 1000, int h = 680);
+                                        int w = 1000, int h = 680, bool show = true);
 
 static void SetupWindowMembers(FakeWindow* w) {
     w->Add(L"Hwnd", [w](WORD, DISPPARAMS*, VARIANT* r) { return RetLong(r, (long)(LONG_PTR)w->frame); });
@@ -587,7 +675,8 @@ static void SetupWorkbookMembers(FakeWorkbook* wb) {
     });
 }
 
-static FakeWorkbook* CreateFakeWorkbook(const std::wstring& name, const std::wstring& path, int x, int y, int w, int h) {
+static FakeWorkbook* CreateFakeWorkbook(const std::wstring& name, const std::wstring& path, int x, int y, int w, int h,
+                                        bool show) {
     FakeWorkbook* wb = new FakeWorkbook();
     wb->name = name;
     wb->path = path;
@@ -604,12 +693,14 @@ static FakeWorkbook* CreateFakeWorkbook(const std::wstring& name, const std::wst
     win->desk = CreateWindowExW(0, L"XLDESK", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, 0, 0, win->frame, nullptr, g_inst, nullptr);
     win->grid = CreateWindowExW(0, L"EXCEL7", name.c_str(), WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, win->desk, nullptr, g_inst, nullptr);
     win->status = CreateWindowExW(0, L"FakeStatus", L"", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, win->frame, nullptr, g_inst, nullptr);
+    FrameChanged(win->frame);  // now with its own title bar
     LayoutFrame(win->frame);
     {   // initial grid size (Excel creates it filling the desk)
         RECT dc;
         GetClientRect(win->desk, &dc);
         SetWindowPos(win->grid, nullptr, 0, 0, dc.right, dc.bottom, SWP_NOZORDER | SWP_NOACTIVATE);
     }
+    if (!show) return wb;
     ShowWindow(win->frame, SW_SHOWNORMAL);
     UpdateWindow(win->frame);
     ActivateFake(win);
@@ -631,6 +722,35 @@ static void SetupApp() {
     a->Add(L"ActiveWindow", [a](WORD, DISPPARAMS*, VARIANT* r) { return RetDisp(r, a->active); });
     a->Add(L"CommandBars", [a](WORD, DISPPARAMS*, VARIANT* r) { return RetDisp(r, &a->commandBars); });
     a->commandBars.Add(L"ExecuteMso", [a](WORD, DISPPARAMS*, VARIANT* r) { a->executeMso++; VariantInit(r); return S_OK; });
+    a->commandBars.Add(L"Item", [a](WORD, DISPPARAMS* p, VARIANT* r) {
+        if (ArgStr(p, 0) != L"Ribbon") return (HRESULT)DISP_E_BADINDEX;
+        return RetDisp(r, &a->ribbonBar);
+    });
+    a->ribbonBar.Add(L"Height", [a](WORD, DISPPARAMS*, VARIANT* r) {
+        return RetLong(r, a->active && a->active->titleBar && !a->active->ribbonOff ? 96 : 0);
+    });
+    a->ribbonBar.Add(L"Visible", [](WORD, DISPPARAMS*, VARIANT* r) { return RetBool(r, true); });
+    a->Add(L"DisplayFullScreen", [](WORD, DISPPARAMS*, VARIANT* r) { return RetBool(r, false); });
+    a->Add(L"ExecuteExcel4Macro", [a](WORD, DISPPARAMS* p, VARIANT* r) {
+        std::wstring m = ArgStr(p, 0);
+        for (wchar_t& c : m) c = (wchar_t)towupper(c);
+        FakeWindow* w = a->active;
+        if (m == L"GET.TOOLBAR(7,\"RIBBON\")") {
+            g_xlmGets++;
+            return RetBool(r, !(w && w->xlmHidden));
+        }
+        if (m == L"SHOW.TOOLBAR(\"RIBBON\",TRUE)" || m == L"SHOW.TOOLBAR(\"RIBBON\",FALSE)") {
+            bool show = m.find(L"TRUE") != std::wstring::npos;
+            if (show) g_xlmShows++;
+            if (w) {
+                w->xlmHidden = !show;
+                if (show && !w->titleBar) AttachTitleBar(w);
+                if (!show && w->titleBar) DetachTitleBar(w);
+            }
+            return RetBool(r, true);
+        }
+        return (HRESULT)DISP_E_EXCEPTION;
+    });
     a->workbooksColl.Add(L"Count", [a](WORD, DISPPARAMS*, VARIANT* r) { return RetLong(r, (long)a->workbooks.size()); });
     a->workbooksColl.Add(L"Item", [a](WORD, DISPPARAMS* p, VARIANT* r) {
         long i = ArgLong(p, 0);
@@ -640,9 +760,16 @@ static void SetupApp() {
     a->workbooksColl.Add(L"Add", [a](WORD, DISPPARAMS*, VARIANT* r) {
         a->adds++;
         std::wstring name = L"Book" + std::to_wstring(++a->bookCounter);
-        FakeWorkbook* wb = CreateFakeWorkbook(name, L"", 260, 180, 900, 620);  // Excel opens it elsewhere
+        // Excel opens it elsewhere, and sets it up (hidden) before it shows it: the new window is
+        // already the active one while it is still being built.
+        FakeWorkbook* wb = CreateFakeWorkbook(name, L"", 260, 180, 900, 620, false);
+        FakeWindow* nw = wb->windows[0];
+        nw->building = true;
+        a->active = nw;
         Fire(XL_NewWorkbook, { VDisp(wb) });
-        if (g_moveNewWindows) SetTimer(wb->windows[0]->frame, 77, 300, nullptr);
+        Fire(XL_WindowActivate, { VDisp(wb), VDisp(nw) });
+        SetTimer(nw->frame, 78, g_buildMs, nullptr);
+        if (g_moveNewWindows) SetTimer(nw->frame, 77, g_buildMs + 300, nullptr);
         return RetDisp(r, wb);
     });
     a->windowsColl.Add(L"Count", [a](WORD, DISPPARAMS*, VARIANT* r) { return RetLong(r, (long)a->AllWindows().size()); });
@@ -840,6 +967,19 @@ static void BreakRibbon(FakeWindow* w) {
     w->sizeAtShow = { rc.right, rc.bottom };
     LayoutFrame(w->frame);
 }
+static int ShownEarly() {
+    int n = 0;
+    for (FakeWindow* w : g_app->AllWindows())
+        if (w->shownEarly) n++;
+    return n;
+}
+static int FrameTop(FakeWindow* w) {  // height of the frame above the client area
+    RECT r;
+    GetWindowRect(w->frame, &r);
+    POINT p = { 0, 0 };
+    ClientToScreen(w->frame, &p);
+    return p.y - r.top;
+}
 static FakeWindow* FindByName(const std::string& name) {
     for (FakeWindow* w : g_app->AllWindows())
         if (Narrow(w->wb->name) == name) return w;
@@ -960,6 +1100,7 @@ int main() {
     HWND s4 = StripOf(w4);
     Check(TabCount(s4) == 3 && Narrow(TabCaption(s4, 2)) == "Book4", "new tab appended at the end: %s", Captions(s4).c_str());
     CheckLayout(w4, "new workbook");
+    Check(!w4->shownEarly && w4->titleBar, "the add-in waited for Excel to show the new window (it has its ribbon)");
 
     // ---- Excel moves a freshly opened window a moment later: it is put back in place ----
     g_moveNewWindows = true;
@@ -972,6 +1113,34 @@ int main() {
     FakeWindow* w5 = g_app->workbooks.back()->windows[0];
     Check(g_app->active == w5 && SameRect(w5->frame, w4->frame), "a window Excel moved right after opening is back in place");
     Check(VisibleFrames() == 1, "still one window on screen (%d)", VisibleFrames());
+
+    // ---- a workbook Excel takes a while to set up: the add-in waits until Excel shows it ----
+    {
+        FakeWindow* before = g_app->active;
+        g_buildMs = 900;
+        VARIANT r;
+        VariantInit(&r);
+        CallByName(&g_app->workbooksColl, L"Add", {}, &r);
+        VariantClear(&r);
+        FakeWindow* slow = g_app->workbooks.back()->windows[0];
+        Pump(450);
+        Check(!IsWindowVisible(slow->frame) && IsWindowVisible(before->frame) && VisibleFrames() == 1,
+              "a window Excel is still setting up is not shown early; the current one stays on screen (%d visible)",
+              VisibleFrames());
+        Pump(1300);
+        Check(g_app->active == slow && IsWindowVisible(slow->frame) && !IsWindowVisible(before->frame) &&
+                  VisibleFrames() == 1 && SameRect(slow->frame, before->frame),
+              "once Excel shows it, it takes the window's place (%d visible)", VisibleFrames());
+        Check(!slow->shownEarly && slow->titleBar, "and it has its ribbon and title bar");
+        CheckLayout(slow, "slowly opened workbook");
+        g_buildMs = 150;
+        // close it again so the rest of the tests see the same workbooks as before
+        CallByName(slow, L"Close", {}, &r);
+        VariantClear(&r);
+        Pump(700);
+        Check(g_app->active == before && IsWindowVisible(before->frame) && VisibleFrames() == 1,
+              "closing it brings the previous workbook back (%d visible)", VisibleFrames());
+    }
 
     // ---- close button on the active tab: the neighbouring tab appears in the same place ----
     HWND s5 = StripOf(w5);
@@ -1060,6 +1229,7 @@ int main() {
     Check(TabCount(sa) == 11, "11 tabs (got %d)", TabCount(sa));
     Check((TabFlags(sa, 0) & 4) != 0, "overflow button shown when tabs do not fit");
     Check(VisibleFrames() == 1, "only one window on screen with 11 workbooks open (%d)", VisibleFrames());
+    Check(ShownEarly() == 0, "no new window was shown before Excel had set it up (%d were)", ShownEarly());
     RECT rl = TabRect(sa, ActiveTabIndex(sa));
     GetClientRect(sa, &sr);
     Check(rl.right <= sr.right - 32 && rl.left >= 4, "active tab scrolled into view (%ld-%ld of %ld)", rl.left, rl.right, sr.right);
@@ -1131,10 +1301,11 @@ int main() {
         Click(sh, Center(TabRect(sh, ActiveTabIndex(sh) == 0 ? 1 : 0)));
         Pump(150);
         FakeWindow* to = g_app->active;
-        int before = to->sizeEvents;
+        int before = to->sizeEvents, hidesBefore = to->hides;
         Pump(2800);
-        Check(to != from && to->sizeEvents == before, "a window shown normally is not resized afterwards (%d extra resizes)",
-              to->sizeEvents - before);
+        Check(to != from && to->sizeEvents == before && to->hides == hidesBefore,
+              "a window shown normally is left alone afterwards (%d extra resizes, %d hides)", to->sizeEvents - before,
+              to->hides - hidesBefore);
     }
 
     // ---- Excel does not lay out the ribbon of a window shown again: the add-in fixes it ----
@@ -1189,15 +1360,78 @@ int main() {
         FakeWindow* w = g_app->active;
         w->ribbonOff = true;
         LayoutFrame(w->frame);
-        int before = w->sizeEvents;
+        int before = w->sizeEvents, hidesBefore = w->hides;
         Pump(8000);
         int refreshes = (w->sizeEvents - before) / 2;
         Check(refreshes >= 1 && refreshes <= 5, "a ribbon hidden on purpose gets only a few refresh attempts (%d in 8 s)",
               refreshes);
+        Check(w->hides == hidesBefore, "and that window is never hidden and shown again for it (%d hides)",
+              w->hides - hidesBefore);
         w->ribbonOff = false;
         LayoutFrame(w->frame);
         Pump(1500);
         CheckLayout(w, "ribbon shown again");
+    }
+
+    // ---- the window loses Office's title bar and its ribbon (Windows' plain title bar is shown) ----
+    {
+        FakeWindow* w = g_app->active;
+        ActivateFake(w);
+        Pump(300);
+        int healthyFrame = FrameTop(w), goodTop = ContentTopOf(w);
+        RECT before = ScreenWindow(w->frame);
+        int hidesBefore = w->hides;
+        DetachTitleBar(w);
+        Check(FrameTop(w) > healthyFrame + 10, "simulated failure: Windows' title bar is shown (frame %d -> %d px)",
+              healthyFrame, FrameTop(w));
+        Pump(3000);
+        RECT after = ScreenWindow(w->frame);
+        Check(w->titleBar && ContentTopOf(w) == goodTop && FrameTop(w) == healthyFrame,
+              "a window without its title bar and ribbon gets them back (grid at %d px, expected %d px)",
+              ContentTopOf(w), goodTop);
+        Check(w->hides > hidesBefore, "by showing it again (%d time(s))", w->hides - hidesBefore);
+        Check(IsWindowVisible(w->frame) && g_app->active == w && GetForegroundWindow() == w->frame &&
+                  EqualRect(&before, &after) && VisibleFrames() == 1,
+              "it stays the active window, in front, in the same place (%d visible)", VisibleFrames());
+        CheckLayout(w, "after the title bar repair");
+        SaveShot(w->frame, (tag + "08_after_titlebar_repair.bmp").c_str());
+    }
+
+    // ---- Excel itself reports the ribbon as hidden: its own show-ribbon command is used ----
+    {
+        FakeWindow* w = g_app->active;
+        int goodTop = ContentTopOf(w);
+        int hidesBefore = w->hides, showsBefore = g_xlmShows;
+        g_reshowFixes = false;  // showing the window again would not help here
+        w->xlmHidden = true;
+        DetachTitleBar(w);
+        Pump(3000);
+        Check(w->titleBar && ContentTopOf(w) == goodTop && g_xlmShows > showsBefore,
+              "when Excel reports the ribbon as hidden, Excel's show-ribbon command brings it back (grid at %d px)",
+              ContentTopOf(w));
+        Check(w->hides == hidesBefore, "without hiding the window (%d hides)", w->hides - hidesBefore);
+        g_reshowFixes = true;
+    }
+
+    // ---- nothing helps: a few attempts only; then Restore Ribbon from the tab menu ----
+    {
+        FakeWindow* w = g_app->active;
+        int hidesBefore = w->hides;
+        g_reshowFixes = false;
+        DetachTitleBar(w);
+        Pump(9000);
+        int tries = w->hides - hidesBefore;
+        Check(!w->titleBar && tries >= 1 && tries <= 4, "a window nothing can repair gets only a few attempts (%d in 9 s)",
+              tries);
+        Check(IsWindowVisible(w->frame) && g_app->active == w && VisibleFrames() == 1,
+              "and it stays on screen as the active window (%d visible)", VisibleFrames());
+        g_reshowFixes = true;
+        HWND sw = StripOf(w);
+        RunCmd(sw, CMD_RESTORE_RIBBON, ActiveTabIndex(sw), 0);
+        Pump(1200);
+        Check(w->titleBar && IsWindowVisible(w->frame) && g_app->active == w,
+              "Restore Ribbon in This Window brings the ribbon back");
+        CheckLayout(w, "after Restore Ribbon");
     }
 
     // ---- tab groups: Move to New Window ----
@@ -1305,6 +1539,8 @@ int main() {
     Pump(900);
     for (FakeWindow* w : g_app->AllWindows()) CheckLayout(w, "re-connected");
     Check(VisibleFrames() == 1, "re-connected: one window again (%d)", VisibleFrames());
+
+    Check(ShownEarly() == 0, "no window was ever shown before Excel had set it up (%d were)", ShownEarly());
 
     // ---- shutdown ----
     addin->OnBeginShutdown(&custom);

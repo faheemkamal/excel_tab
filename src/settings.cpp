@@ -27,6 +27,11 @@ void Settings::Load() {
     verbose = ReadDword(HKEY_CURRENT_USER, WT_REGKEY, L"VerboseLog", 0) != 0;
     DWORD t = ReadDword(HKEY_CURRENT_USER, WT_REGKEY, L"Theme", THEME_AUTO);
     theme = (t <= THEME_DARK) ? (int)t : THEME_AUTO;
+    titleBarSeen = ReadDword(HKEY_CURRENT_USER, WT_REGKEY, L"OfficeTitleBarSeen", 0) != 0;
+}
+
+void Settings::SaveTitleBarSeen() const {
+    WriteDword(HKEY_CURRENT_USER, WT_REGKEY, L"OfficeTitleBarSeen", titleBarSeen ? 1 : 0);
 }
 
 void Settings::Save() const {

@@ -515,6 +515,7 @@ void ShowContextMenu(StripState* s, POINT screen, int idx) {
     }
     if (!moveToUsed) DestroyMenu(moveTo);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, CMD_RESTORE_RIBBON, L"Restore &Ribbon in This Window");
     AppendMenuW(opt, MF_STRING | (g_settings.alignWindows ? MF_CHECKED : 0), CMD_OPT_ALIGN,
                 L"&Single-window mode (one Excel window per tab group)");
     AppendMenuW(opt, MF_STRING | (g_settings.showClose ? MF_CHECKED : 0), CMD_OPT_CLOSEBTN,

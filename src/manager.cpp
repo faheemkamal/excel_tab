@@ -236,7 +236,14 @@ void Manager::Stop(bool restoreWindows) {
     layoutWatch_.clear();
     unnudge_.clear();
     repairs_.clear();
-    expectedTop_ = 0;
+    verified_.clear();
+    watchAgain_.clear();
+    history_.clear();
+    reports_ = 0;
+    officeTitleBar_ = false;
+    restoreCheck_ = nullptr;
+    awaitHwnd_ = nullptr;
+    sizeMove_ = false;
     tabs_.clear();
     pending_.clear();
     groups_.clear();
@@ -429,6 +436,15 @@ void Manager::SyncNow() {
             if (synced_) recent_.push_back({ f.hwnd, now });
         }
     }
+    history_.erase(std::remove_if(history_.begin(), history_.end(), [](const WinHistory& h) { return !IsWindow(h.hwnd); }),
+                   history_.end());
+    for (const TabInfo& t : merged) {
+        if (!IsWindowVisible(t.hwnd)) continue;
+        WinHistory& h = History(t.hwnd);
+        if (h.firstVisible) continue;
+        h.firstVisible = now;  // Excel has shown it (the add-in notes the windows it shows itself)
+        if (synced_) recent_.push_back({ t.hwnd, now });  // a new window: leave it on screen for a moment
+    }
     synced_ = true;
 
     recent_.erase(std::remove_if(recent_.begin(), recent_.end(),
@@ -613,8 +629,29 @@ std::vector<HWND> Manager::Members(int id) const {
     return m;
 }
 
+// The add-in shows a window only if it is on screen already or the add-in hid it itself. A window
+// Excel has not shown yet is still being set up (showing it early can leave it without its ribbon
+// and title bar), and a window Excel has hidden itself is Excel's business.
+bool Manager::MayShow(HWND w) const {
+    return IsWindow(w) && (IsWindowVisible(w) || std::find(hidden_.begin(), hidden_.end(), w) != hidden_.end());
+}
+
+void Manager::NoteShown(HWND w, const wchar_t* via) {
+    WinHistory& h = History(w);
+    DWORD now = GetTickCount();
+    if (!h.firstVisible) {
+        h.firstVisible = now;
+        h.shownFirstByUs = true;
+    }
+    h.shows++;
+    h.lastShown = now;
+    h.lastVia = via;
+}
+
 HWND Manager::Neighbor(int id, HWND leaving) const {
-    std::vector<HWND> m = Members(id);
+    std::vector<HWND> m;
+    for (HWND h : Members(id))
+        if (h == leaving || MayShow(h)) m.push_back(h);
     auto it = std::find(m.begin(), m.end(), leaving);
     if (it == m.end()) return m.empty() ? nullptr : m.front();
     if (it + 1 != m.end()) return *(it + 1);
@@ -664,6 +701,23 @@ bool Manager::IsRecent(HWND h, DWORD now) const {
     return false;
 }
 
+// A window Excel has only just opened (or not shown yet): Excel may still move it.
+bool Manager::IsFresh(HWND h, DWORD now) const {
+    if (IsRecent(h, now)) return true;
+    for (const WinHistory& x : history_)
+        if (x.hwnd == h) return !x.firstVisible || now - x.firstVisible <= kRecentMs;
+    return false;
+}
+
+// Keeps a window Excel has just opened in its group's place for a moment (Excel may move it once).
+void Manager::StartSettle(int gid, HWND w, DWORD now) {
+    if (GroupInfo* g = FindGroup(gid)) {
+        g->settleHwnd = w;
+        g->settleUntil = now + kSettleMs;
+        g->settleTries = 0;
+    }
+}
+
 void Manager::Snapshot(GroupInfo& g) {
     HWND w = g.shown;
     if (!w || !IsWindow(w) || !IsWindowVisible(w) || IsIconic(w)) return;
@@ -675,9 +729,14 @@ void Manager::Snapshot(GroupInfo& g) {
     g.maximized = IsZoomed(w) != FALSE;
     g.hasPlace = true;
     int top = ContentTop(w);
-    int dock = TopDockHeight(w);
-    bool healthy = dock >= 0 ? dock >= Scale(20, DpiForWindow(w)) : !IsWatched(w);
-    if (top > 0 && healthy) g.goodTop = top;
+    if (top > 0) {
+        // Never learn the reference from a window whose ribbon seems to be missing (unless that
+        // layout was taken as intended after repairs changed nothing).
+        bool accepted = false;
+        for (const std::pair<HWND, int>& v : verified_)
+            if (v.first == w && v.second == top) accepted = true;
+        if (g.goodTop == 0 || top + Scale(24, DpiForWindow(w)) >= g.goodTop || accepted) g.goodTop = top;
+    }
 }
 
 bool Manager::AtPlace(HWND w, const GroupInfo& g) const {
@@ -693,7 +752,12 @@ bool Manager::AtPlace(HWND w, const GroupInfo& g) const {
 }
 
 // Shows (and activates) a window exactly where its group is.
-void Manager::PlaceAndShow(HWND w, const GroupInfo& g) {
+void Manager::PlaceAndShow(HWND w, const GroupInfo& g, const wchar_t* via) {
+    if (!MayShow(w)) {
+        LogV(L"Not showing window %p (%ls): Excel has not shown it yet", w, via);
+        return;
+    }
+    bool wasVisible = IsWindowVisible(w) != FALSE;
     placing_ = true;
     DisableTransitions(w);
     if (g.hasPlace) {
@@ -726,11 +790,17 @@ void Manager::PlaceAndShow(HWND w, const GroupInfo& g) {
     }
     placing_ = false;
     hidden_.erase(std::remove(hidden_.begin(), hidden_.end(), w), hidden_.end());
-    WatchLayout(w, g.goodTop);
+    if (!wasVisible) NoteShown(w, via);
+    WatchLayout(w);
 }
 
 // Shows a hidden window of a group without activating it (used while Excel closes a window).
-void Manager::ShowNoActivate(HWND w, const GroupInfo& g) {
+void Manager::ShowNoActivate(HWND w, const GroupInfo& g, const wchar_t* via) {
+    if (!MayShow(w)) {
+        LogV(L"Not showing window %p (%ls): Excel has not shown it yet", w, via);
+        return;
+    }
+    bool wasVisible = IsWindowVisible(w) != FALSE;
     placing_ = true;
     DisableTransitions(w);
     if (g.hasPlace && !g.maximized && !IsZoomed(w) && !IsIconic(w))
@@ -739,13 +809,14 @@ void Manager::ShowNoActivate(HWND w, const GroupInfo& g) {
     ShowWindow(w, SW_SHOWNA);
     placing_ = false;
     hidden_.erase(std::remove(hidden_.begin(), hidden_.end(), w), hidden_.end());
+    if (!wasVisible) NoteShown(w, via);
     if (GroupInfo* gg = FindGroup(g.id)) {
         if (!AtPlace(w, *gg)) {  // size/state still off: fix it as soon as it is active
             gg->settleHwnd = w;
             gg->settleUntil = GetTickCount() + kSettleMs;
             gg->settleTries = 0;
         }
-        WatchLayout(w, gg->goodTop);
+        WatchLayout(w);
     }
 }
 
@@ -757,6 +828,7 @@ void Manager::HideWindow(HWND h) {
     placing_ = true;
     ShowWindow(h, SW_HIDE);
     placing_ = false;
+    History(h).hides++;
 }
 
 void Manager::ShowAllHidden() {
@@ -766,12 +838,14 @@ void Manager::ShowAllHidden() {
         if (IsWindow(h) && !IsWindowVisible(h)) {
             DisableTransitions(h);
             ShowWindow(h, SW_SHOWNA);
+            NoteShown(h, L"showing every window");
         }
 }
 
 // Makes <target> the window on screen for group <g>: it takes the place of the current one,
-// which is then hidden.
-void Manager::SwitchShown(GroupInfo& g, HWND target) {
+// which is then hidden. Returns false, changing nothing, while Excel has not shown <target> yet.
+bool Manager::SwitchShown(GroupInfo& g, HWND target) {
+    if (!MayShow(target)) return false;
     int gid = g.id;
     HWND prev = g.shown;
     if (prev && prev != target && IsWindow(prev)) Snapshot(g);
@@ -779,12 +853,13 @@ void Manager::SwitchShown(GroupInfo& g, HWND target) {
         g.shown = target;
         Snapshot(g);
     }
-    if (!IsWindowVisible(target) || IsIconic(target) || !AtPlace(target, g)) PlaceAndShow(target, g);
+    if (!IsWindowVisible(target) || IsIconic(target) || !AtPlace(target, g)) PlaceAndShow(target, g, L"tab switch");
     GroupInfo* gg = FindGroup(gid);
-    if (!gg) return;
+    if (!gg) return true;
     gg->shown = target;
-    if (prev != target) WatchLayout(target, gg->goodTop);
+    if (prev != target) WatchLayout(target);
     if (prev && prev != target && IsWindow(prev) && GroupOf(prev) == gid) HideWindow(prev);
+    return true;
 }
 
 void Manager::AssignGroups(std::vector<TabInfo>& tabs) {
@@ -816,13 +891,18 @@ void Manager::Reconcile(HWND active, DWORD now) {
         int gid = GroupOf(active);
         GroupInfo* g = FindGroup(gid);
         if (g && (g->shown != active || !IsWindowVisible(active))) {
-            bool fresh = IsRecent(active, now);
-            SwitchShown(*g, active);
-            g = FindGroup(gid);
-            if (g && fresh) {  // Excel may still move a window it has just opened
-                g->settleHwnd = active;
-                g->settleUntil = now + kSettleMs;
-                g->settleTries = 0;
+            if (!MayShow(active)) {
+                // Excel is still setting this window up and shows it when it is ready: wait for
+                // that (looking again every moment for a few seconds), never show it before.
+                if (awaitHwnd_ != active) {
+                    awaitHwnd_ = active;
+                    awaitSince_ = now;
+                    LogV(L"Waiting for Excel to show window %p", active);
+                }
+                if (now - awaitSince_ < 5000) ScheduleSync(60);
+            } else {
+                bool fresh = IsFresh(active, now);
+                if (SwitchShown(*g, active) && fresh) StartSettle(gid, active, now);
             }
         }
     }
@@ -837,10 +917,15 @@ void Manager::Reconcile(HWND active, DWORD now) {
             for (HWND m : members)
                 if (IsWindowVisible(m)) { pick = m; break; }
             if (!pick) {
-                pick = members.front();
-                ShowNoActivate(pick, *g);
-                g = FindGroup(gid);
-                if (!g) continue;
+                for (HWND m : members)
+                    if (MayShow(m)) { pick = m; break; }
+                if (pick) {
+                    ShowNoActivate(pick, *g, L"window of its group");
+                    g = FindGroup(gid);
+                    if (!g) continue;
+                } else {
+                    pick = members.front();  // Excel shows it when it is ready
+                }
             }
             g->shown = pick;
         }
@@ -849,7 +934,7 @@ void Manager::Reconcile(HWND active, DWORD now) {
             if (g->hasPlace && GetActiveWindow() == g->shown && IsWindowVisible(g->shown) && !AtPlace(g->shown, *g) &&
                 g->settleTries < 1) {
                 ++g->settleTries;
-                PlaceAndShow(g->shown, *g);
+                PlaceAndShow(g->shown, *g, L"keeping a new window in place");
                 g = FindGroup(gid);
                 if (!g) continue;
             }
@@ -896,7 +981,11 @@ void Manager::ShowActive(HWND h) {
         ScheduleSync(0);
         return;
     }
-    if (g->shown != h || !IsWindowVisible(h)) SwitchShown(*g, h);
+    if (g->shown != h || !IsWindowVisible(h)) {
+        DWORD now = GetTickCount();
+        bool fresh = IsFresh(h, now);
+        if (SwitchShown(*g, h) && fresh) StartSettle(gid, h, now);
+    }
     lastActive_ = h;
 }
 
@@ -913,7 +1002,7 @@ void Manager::SplitTab(HWND t) {
     if (next) {
         if (GroupInfo* g = FindGroup(src)) {  // the old window now shows the neighbouring tab
             g->shown = next;
-            PlaceAndShow(next, *g);
+            PlaceAndShow(next, *g, L"next tab after Move to New Window");
         }
     }
     // The new window gets the size of the old one, moved a little so both can be seen.
@@ -945,7 +1034,7 @@ void Manager::SplitTab(HWND t) {
     gn->hasPlace = true;
     gn->goodTop = ref.goodTop;
     gn->shown = t;
-    PlaceAndShow(t, *gn);
+    PlaceAndShow(t, *gn, L"Move to New Window");
     if ((gn = FindGroup(gid))) Snapshot(*gn);
     ActivateViaExcel(t);
     lastActive_ = t;
@@ -964,7 +1053,7 @@ void Manager::MoveTabToGroup(HWND t, int dst) {
     if (next) {
         if (GroupInfo* g = FindGroup(src)) {  // the old window keeps showing a tab
             g->shown = next;
-            ShowNoActivate(next, *g);
+            ShowNoActivate(next, *g, L"next tab after Move to Window");
         }
     }
     if (GroupInfo* gd = FindGroup(dst)) {
@@ -996,13 +1085,184 @@ void Manager::MergeAll(HWND into) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Ribbon layout watch
+// Ribbon health
+//
+// Office 2013 and newer draw the title bar of a workbook window themselves, as part of the ribbon.
+// Rarely an Excel window comes up without it: Windows' plain title bar is shown and the ribbon and
+// the Quick Access Toolbar are missing ("no title bar"). Less clear-cut, the ribbon area can be
+// laid out too small: the grid then starts clearly higher than in the other workbook windows
+// ("squashed"). Visible workbook windows are checked right after the add-in shows them and with
+// every sync (about once a second); a wrong layout has to last a moment before anything is done.
+// The repairs are spaced out further each time and limited in number:
+//   - squashed: the window is resized by one pixel and back, so Excel lays it out again;
+//   - no title bar: the same first; then Excel's own "show ribbon" command if Excel reports the
+//     ribbon of that window as hidden, otherwise the window is hidden for an instant and shown
+//     again behind a picture of itself, so nothing blinks.
+// A layout the repairs do not change is in the end taken as intended (for example Auto-hide
+// Ribbon). "Restore Ribbon" on the tab menu starts the repairs again by hand. The first few cases
+// in a session are described in detail in the log.
 
-// Where the grid area (XLDESK) starts, in the window's client coordinates. Below the title bar,
+namespace {
+const wchar_t kCoverClass[] = L"WorkbookTabsCover";
+const DWORD kRepairGrace = 250;                                     // a wrong layout must last this long
+const DWORD kRepairGap[] = { 400, 1000, 2000, 4000, 8000, 16000 };  // pause after each attempt
+const int kMaxRepairs = (int)(sizeof(kRepairGap) / sizeof(kRepairGap[0]));
+const int kMaxReports = 3;                                          // detailed log reports per session
+const DWORD kNewWindowCalm = 3000;  // no re-showing a window during its first seconds on screen
+
+void DwmFlushNow() {
+    typedef HRESULT(WINAPI * PFN)();
+    static PFN pFlush = [] {
+        HMODULE m = GetModuleHandleW(L"dwmapi.dll");
+        if (!m) m = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        return m ? reinterpret_cast<PFN>(GetProcAddress(m, "DwmFlush")) : nullptr;
+    }();
+    if (pFlush) pFlush();
+}
+
+LRESULT CALLBACK CoverProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    switch (m) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        HBITMAP bmp = reinterpret_cast<HBITMAP>(GetWindowLongPtrW(h, GWLP_USERDATA));
+        if (dc && bmp) {
+            HDC mem = CreateCompatibleDC(dc);
+            HGDIOBJ old = SelectObject(mem, bmp);
+            RECT rc;
+            GetClientRect(h, &rc);
+            BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteDC(mem);
+        }
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_NCDESTROY: {
+        HBITMAP bmp = reinterpret_cast<HBITMAP>(SetWindowLongPtrW(h, GWLP_USERDATA, 0));
+        if (bmp) DeleteObject(bmp);
+        break;
+    }
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+// A borderless window that shows what is on screen at <r> right now.
+HWND CreateCover(const RECT& r) {
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = CoverProc;
+        wc.hInstance = g_hInst;
+        wc.lpszClassName = kCoverClass;
+        registered = RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+        if (!registered) return nullptr;
+    }
+    int cx = r.right - r.left, cy = r.bottom - r.top;
+    if (cx <= 0 || cy <= 0) return nullptr;
+    HDC screen = GetDC(nullptr);
+    if (!screen) return nullptr;
+    HDC mem = CreateCompatibleDC(screen);
+    HBITMAP bmp = mem ? CreateCompatibleBitmap(screen, cx, cy) : nullptr;
+    if (bmp) {
+        HGDIOBJ old = SelectObject(mem, bmp);
+        BitBlt(mem, 0, 0, cx, cy, screen, r.left, r.top, SRCCOPY | CAPTUREBLT);
+        SelectObject(mem, old);
+    }
+    if (mem) DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+    if (!bmp) return nullptr;
+    HWND cover = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kCoverClass, L"", WS_POPUP, r.left, r.top, cx, cy,
+                                 nullptr, nullptr, g_hInst, nullptr);
+    if (!cover) {
+        DeleteObject(bmp);
+        return nullptr;
+    }
+    SetWindowLongPtrW(cover, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(bmp));
+    return cover;
+}
+
+void LogChildWindow(HWND c, HWND frame, int depth) {
+    wchar_t cls[64] = L"", title[48] = L"";
+    GetClassNameW(c, cls, 64);
+    GetWindowTextW(c, title, 48);
+    RECT r;
+    GetWindowRect(c, &r);
+    MapWindowPoints(HWND_DESKTOP, frame, reinterpret_cast<POINT*>(&r), 2);
+    Log(L"   %ls%ls \"%ls\" at %ld,%ld size %ldx%ld%ls", depth > 1 ? L"   " : L"", cls, title, r.left, r.top,
+        r.right - r.left, r.bottom - r.top, IsWindowVisible(c) ? L"" : L" (hidden)");
+}
+
+int MetricForDpi(int index, UINT dpi) {
+    typedef int(WINAPI * PFN)(int, UINT);
+    static PFN pGet =
+        reinterpret_cast<PFN>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetSystemMetricsForDpi"));
+    if (pGet) return pGet(index, dpi);
+    HDC dc = GetDC(nullptr);
+    int sys = dc ? GetDeviceCaps(dc, LOGPIXELSY) : 96;
+    if (dc) ReleaseDC(nullptr, dc);
+    return MulDiv(GetSystemMetrics(index), (int)dpi, sys > 0 ? sys : 96);
+}
+
+// Height of a window's frame above its client area: Windows' title bar plus the border, or only
+// the border when the application draws its own title bar (Office does).
+int TopFrameHeight(HWND w) {
+    RECT wr;
+    POINT p = { 0, 0 };
+    if (!GetWindowRect(w, &wr) || !ClientToScreen(w, &p)) return -1;
+    return p.y - wr.top;
+}
+
+// The smallest frame above the client area that means "Windows draws this window's title bar".
+int CaptionThreshold(UINT dpi) {
+    int border = MetricForDpi(SM_CYSIZEFRAME, dpi) + MetricForDpi(SM_CXPADDEDBORDER, dpi);
+    return border + MetricForDpi(SM_CYCAPTION, dpi) * 2 / 3;
+}
+
+const wchar_t* KindName(int kind) {
+    switch (kind) {
+    case RIBBON_NO_TITLEBAR: return L"Windows' own title bar is shown, the ribbon and Office's title bar are missing";
+    case RIBBON_SQUASHED: return L"the ribbon area is laid out too small";
+    default: return L"the window looks normal";
+    }
+}
+
+// coll("name"), e.g. CommandBars("Ribbon").
+Disp ItemByName(const Disp& coll, const wchar_t* name) {
+    if (!coll) return Disp();
+    VARIANT a;
+    VariantInit(&a);
+    a.vt = VT_BSTR;
+    a.bstrVal = SysAllocString(name);
+    VARIANT r;
+    VariantInit(&r);
+    HRESULT hr = coll.Invoke(L"Item", DISPATCH_PROPERTYGET | DISPATCH_METHOD, &r, 1, &a);
+    VariantClear(&a);
+    Disp d = SUCCEEDED(hr) ? DispFromVariant(r) : Disp();
+    VariantClear(&r);
+    return d;
+}
+
+std::wstring Ago(DWORD now, DWORD t) {
+    if (!t) return L"never";
+    wchar_t b[40];
+    _snwprintf(b, 40, L"%lu ms ago", (unsigned long)(now - t));
+    b[39] = 0;
+    return b;
+}
+}  // namespace
+
+// Where the grid area (XLDESK) starts, in the window's client coordinates: below the title bar,
 // the ribbon and the formula bar in a healthy window; much higher when the ribbon is missing.
+// Also valid for hidden windows (they keep their last layout).
 int Manager::ContentTop(HWND frame) {
     HWND desk = Host::FindDesk(frame);
-    if (!desk || !IsWindowVisible(desk)) return -1;
+    if (!desk || !(GetWindowLongPtrW(desk, GWL_STYLE) & WS_VISIBLE)) return -1;
     RECT r;
     GetWindowRect(desk, &r);
     POINT p = { r.left, r.top };
@@ -1010,33 +1270,68 @@ int Manager::ContentTop(HWND frame) {
     return p.y;
 }
 
-// Height of Excel's top command-bar area, which holds the ribbon and the title-bar icons:
-// -1 if the window has no such area (unknown layout), 0 if it is hidden or empty.
-int Manager::TopDockHeight(HWND frame) {
-    HWND dock = FindWindowExW(frame, nullptr, L"MsoCommandBarDock", L"MsoDockTop");
-    if (!dock) return -1;
-    if (!IsWindowVisible(dock)) return 0;
-    RECT r;
-    GetWindowRect(dock, &r);
-    return r.bottom - r.top;
+bool Manager::TitleBarKnown() const { return officeTitleBar_ || g_settings.titleBarSeen; }
+
+// True if Windows draws this window's title bar (Office normally draws its own).
+bool Manager::HasWindowsTitleBar(HWND w) const {
+    if (!IsWindow(w) || IsIconic(w)) return false;
+    return TopFrameHeight(w) >= CaptionThreshold(DpiForWindow(w));
 }
 
-// True if the ribbon of <w> is missing: its command-bar area is empty and the grid starts clearly
-// higher than in a window whose ribbon is there. <refTop> is the grid position in the window shown
-// before (used when the command-bar area cannot be found).
-bool Manager::RibbonMissing(HWND w, int refTop) {
-    int top = ContentTop(w);
-    if (top < 0) return false;
+// Learns from healthy windows that this Excel draws its own title bars (remembered across sessions,
+// so a broken window is recognised even when it is the only one).
+void Manager::LearnTitleBar(HWND w) {
+    if (officeTitleBar_ || !IsWindow(w) || !IsWindowVisible(w) || IsIconic(w)) return;
     UINT dpi = DpiForWindow(w);
-    int dock = TopDockHeight(w);
-    if (dock >= Scale(20, dpi)) {
-        expectedTop_ = top;  // ribbon present: remember where the grid starts
-        return false;
+    int threshold = CaptionThreshold(dpi);
+    int frame = TopFrameHeight(w);
+    // Office's title bar and at least the ribbon tabs above the grid: not a window in full-screen
+    // or Auto-hide Ribbon mode, which has no title bar at all.
+    if (frame < 0 || frame >= threshold || ContentTop(w) < threshold * 5 / 2) return;
+    officeTitleBar_ = true;
+    Log(L"Excel draws its own title bars here (frame above the client area %d px, Windows' title bar would be "
+        L"%d px or more; grid at %d px)",
+        frame, threshold, ContentTop(w));
+    if (!g_settings.titleBarSeen) {
+        g_settings.titleBarSeen = true;
+        g_settings.SaveTitleBarSeen();
     }
-    int tolerance = Scale(24, dpi);
-    if (dock < 0) return refTop > 0 && top + tolerance < refTop;
-    int ref = std::max(refTop, expectedTop_);
-    return ref > 0 && top + tolerance < ref;
+}
+
+// Where the grid starts in the other workbook windows of this Excel (hidden ones included; windows
+// that are being repaired or have lost their title bar are left out). The window shown before is
+// the fallback when there are no others. <sample> receives a window with that layout (for the log).
+int Manager::ExpectedTop(HWND w, HWND* sample) {
+    UINT dpi = DpiForWindow(w);
+    bool known = TitleBarKnown();
+    std::vector<std::pair<int, HWND>> tops;
+    for (const TabInfo& t : tabs_) {
+        HWND o = t.hwnd;
+        if (o == w || !IsWindow(o) || IsIconic(o) || DpiForWindow(o) != dpi) continue;
+        bool suspect = known && HasWindowsTitleBar(o);
+        for (const Repair& r : repairs_)
+            if (r.hwnd == o) suspect = true;
+        if (suspect) continue;
+        int top = ContentTop(o);
+        if (top > 0) tops.push_back({ top, o });
+    }
+    if (!tops.empty()) {
+        std::sort(tops.begin(), tops.end(),
+                  [](const std::pair<int, HWND>& a, const std::pair<int, HWND>& b) { return a.first < b.first; });
+        const std::pair<int, HWND>& m = tops[tops.size() / 2];  // median (upper one for an even count)
+        if (sample) *sample = m.second;
+        return m.first;
+    }
+    if (sample) *sample = nullptr;
+    GroupInfo* g = FindGroup(GroupOf(w));
+    return g ? g->goodTop : 0;
+}
+
+int Manager::RibbonKind(HWND w, int top, int ref) {
+    LearnTitleBar(w);
+    if (HasWindowsTitleBar(w) && TitleBarKnown()) return RIBBON_NO_TITLEBAR;
+    if (ref > 0 && top >= 0 && top + Scale(24, DpiForWindow(w)) < ref) return RIBBON_SQUASHED;
+    return RIBBON_OK;
 }
 
 bool Manager::IsWatched(HWND w) const {
@@ -1045,21 +1340,23 @@ bool Manager::IsWatched(HWND w) const {
     return false;
 }
 
-void Manager::WatchLayout(HWND w, int refTop) {
+void Manager::WatchLayout(HWND w) {
     if (!w || !msgWnd_ || !running_) return;
     DWORD now = GetTickCount();
-    // A window shown again starts a fresh repair episode.
+    // A window shown again is judged afresh.
     repairs_.erase(std::remove_if(repairs_.begin(), repairs_.end(), [w](const Repair& r) { return r.hwnd == w; }),
                    repairs_.end());
+    verified_.erase(std::remove_if(verified_.begin(), verified_.end(),
+                                   [w](const std::pair<HWND, int>& v) { return v.first == w; }),
+                    verified_.end());
     bool found = false;
     for (LayoutWatch& c : layoutWatch_)
         if (c.hwnd == w) {
-            c.refTop = refTop;
             c.start = now;
             c.step = 0;
             found = true;
         }
-    if (!found) layoutWatch_.push_back({ w, refTop, now, 0, 0 });
+    if (!found) layoutWatch_.push_back({ w, now, 0 });
     EnsureLayoutTimer();
 }
 
@@ -1070,8 +1367,10 @@ void Manager::EnsureLayoutTimer() {
     }
 }
 
-// One pixel smaller now, back to the old size a moment later (see CheckLayouts): Excel lays
-// the window out again, including the ribbon.
+void Manager::OnFrameSizeMove(bool inLoop) { sizeMove_ = inLoop; }
+
+// One pixel smaller now, back to the old size a moment later (see CheckLayouts): Excel lays the
+// window out again.
 void Manager::Nudge(HWND w) {
     RECT r;
     GetWindowRect(w, &r);
@@ -1082,6 +1381,258 @@ void Manager::Nudge(HWND w) {
     placing_ = false;
     unnudge_.push_back({ w, cx, cy, IsZoomed(w) != FALSE, GetTickCount() + 60 });
     EnsureLayoutTimer();  // CheckLayouts gives the window its size back
+}
+
+// Showing a window again changes activation for an instant, so only do it while the user is
+// working in that Excel window (or it is not the active one), not while a cell is being edited,
+// a dialog is open, the mouse button is down or the window is being moved.
+bool Manager::CanReshow(HWND w) {
+    if (sizeMove_ || (GetKeyState(VK_LBUTTON) & 0x8000) || (GetKeyState(VK_RBUTTON) & 0x8000)) return false;
+    if (GetActiveWindow() == w && GetForegroundWindow() != w) return false;
+    return !ExcelBusy();
+}
+
+// Hides the window for an instant and shows it again, which makes Excel set up its ribbon again.
+// A picture of the window covers it meanwhile, and activation stays inside Excel.
+void Manager::Reshow(HWND w) {
+    RECT r;
+    GetWindowRect(w, &r);
+    bool active = GetActiveWindow() == w;
+    HWND cover = CreateCover(r);
+    placing_ = true;
+    if (cover) {
+        HWND above = GetWindow(w, GW_HWNDPREV);  // directly above <w> in the z-order
+        SetWindowPos(cover, above ? above : HWND_TOP, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+        UpdateWindow(cover);
+        DwmFlushNow();
+        if (active) SetActiveWindow(cover);
+    }
+    ShowWindow(w, SW_HIDE);
+    ShowWindow(w, SW_SHOWNA);
+    RedrawWindow(w, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    DwmFlushNow();
+    if (active) {
+        SetActiveWindow(w);
+        SetForegroundWindow(w);
+    }
+    placing_ = false;
+    if (cover) DestroyWindow(cover);
+    History(w).repairs++;
+}
+
+// GET.TOOLBAR(7, "Ribbon"): does Excel show the ribbon of the active window? 1 yes, 0 no,
+// -1 unknown (for example when Excel 4.0 macros are switched off).
+int Manager::XlmRibbonShown() {
+    VARIANT a;
+    VariantInit(&a);
+    a.vt = VT_BSTR;
+    a.bstrVal = SysAllocString(L"GET.TOOLBAR(7,\"Ribbon\")");
+    VARIANT r;
+    VariantInit(&r);
+    HRESULT hr = app_.Call(L"ExecuteExcel4Macro", 1, &a, &r);
+    VariantClear(&a);
+    int shown = -1;
+    if (SUCCEEDED(hr) && r.vt == VT_BOOL) shown = r.boolVal ? 1 : 0;
+    VariantClear(&r);
+    return shown;
+}
+
+// SHOW.TOOLBAR("Ribbon", TRUE): Excel's own command to show the ribbon of the active window.
+bool Manager::XlmShowRibbon() {
+    VARIANT a;
+    VariantInit(&a);
+    a.vt = VT_BSTR;
+    a.bstrVal = SysAllocString(L"SHOW.TOOLBAR(\"Ribbon\",TRUE)");
+    VARIANT r;
+    VariantInit(&r);
+    HRESULT hr = app_.Call(L"ExecuteExcel4Macro", 1, &a, &r);
+    VariantClear(&a);
+    VariantClear(&r);
+    if (FAILED(hr)) Log(L"Excel's show-ribbon command failed (0x%08lX)", (unsigned long)hr);
+    return SUCCEEDED(hr);
+}
+
+void Manager::DumpLayout(HWND frame, const wchar_t* label) {
+    if (!frame || !IsWindow(frame)) return;
+    RECT wr;
+    GetWindowRect(frame, &wr);
+    Log(L"Layout of the %ls window %p (%ldx%ld, DPI %u, grid at %d px):", label, frame, wr.right - wr.left,
+        wr.bottom - wr.top, DpiForWindow(frame), ContentTop(frame));
+    int lines = 0;
+    for (HWND c = GetWindow(frame, GW_CHILD); c && lines < 30; c = GetWindow(c, GW_HWNDNEXT)) {
+        LogChildWindow(c, frame, 1);
+        ++lines;
+        int sub = 0;
+        for (HWND g = GetWindow(c, GW_CHILD); g && sub < 4 && lines < 30; g = GetWindow(g, GW_HWNDNEXT)) {
+            LogChildWindow(g, frame, 2);
+            ++sub;
+            ++lines;
+        }
+    }
+}
+
+Manager::WinHistory& Manager::History(HWND w) {
+    for (WinHistory& h : history_)
+        if (h.hwnd == w) return h;
+    WinHistory h;
+    h.hwnd = w;
+    history_.push_back(h);
+    return history_.back();
+}
+
+// Everything the log needs to find out why a window lost its ribbon. <force>: also beyond the
+// first few reports of the session (Restore Ribbon chosen by the user).
+void Manager::ReportRibbon(HWND w, int kind, int top, int ref, HWND sample, bool force) {
+    if (!force && reports_ >= kMaxReports) return;
+    ++reports_;
+    DWORD now = GetTickCount();
+    RECT wr = {};
+    GetWindowRect(w, &wr);
+    UINT dpi = DpiForWindow(w);
+    const TabInfo* t = Find(w);
+    Log(L"Ribbon report for window %p \"%ls\": %ls", w, t ? t->caption.c_str() : L"", KindName(kind));
+    Log(L"  grid at %d px (other windows: %d px); frame above the client area %d px (Windows' title bar: %d px or "
+        L"more); %ldx%ld at %ld,%ld%ls; DPI %u; style %08lX, extended style %08lX",
+        top, ref, TopFrameHeight(w), CaptionThreshold(dpi), wr.right - wr.left, wr.bottom - wr.top, wr.left, wr.top,
+        IsZoomed(w) ? L", maximized" : L"", dpi, (unsigned long)GetWindowLongPtrW(w, GWL_STYLE),
+        (unsigned long)GetWindowLongPtrW(w, GWL_EXSTYLE));
+    if (ExcelBusy()) {
+        Log(L"  Excel is busy (a cell is being edited or a dialog is open)");
+    } else {
+        HWND aw = ActiveHwnd();
+        HRESULT hr = S_OK;
+        bool full = app_.GetBool(L"DisplayFullScreen", false, &hr);
+        const wchar_t* ribbon = L"not asked (not the active window)";
+        if (aw == w) {
+            int x = XlmRibbonShown();
+            ribbon = x == 1 ? L"shown" : x == 0 ? L"HIDDEN" : L"unknown";
+        }
+        Disp bar = ItemByName(app_.GetObj(L"CommandBars"), L"Ribbon");
+        long height = bar ? bar.GetLong(L"Height", -1) : -1;
+        Log(L"  Excel: %ls the active window; full screen %ls; ribbon %ls; CommandBars(\"Ribbon\") %ls, height %ld",
+            aw == w ? L"it is" : L"it is not", SUCCEEDED(hr) ? (full ? L"on" : L"off") : L"unknown", ribbon,
+            bar ? L"found" : L"not found", height);
+    }
+    const WinHistory& h = History(w);
+    Log(L"  history: created %ls; first on screen %ls%ls; shown by the add-in %d times (last %ls%ls%ls); hidden by "
+        L"the add-in %d times; repaired %d times",
+        h.created ? Ago(now, h.created).c_str() : L"before the add-in started", Ago(now, h.firstVisible).c_str(),
+        h.firstVisible ? (h.shownFirstByUs ? L", shown first by the add-in" : L", shown first by Excel") : L"",
+        h.shows, Ago(now, h.lastShown).c_str(), h.lastVia ? L", " : L"", h.lastVia ? h.lastVia : L"", h.hides,
+        h.repairs);
+    DumpLayout(w, L"affected");
+    if (sample && sample != w) DumpLayout(sample, L"normal");
+}
+
+// Judges one visible window and, if its ribbon is missing, takes the next repair step when due.
+void Manager::CheckRibbon(HWND w, DWORD now) {
+    if (!IsWindow(w) || !IsWindowVisible(w) || IsIconic(w)) return;
+    for (const Unnudge& u : unnudge_)
+        if (u.hwnd == w) return;  // a refresh is still in progress
+    int top = ContentTop(w);
+    if (top < 0) return;
+    HWND sample = nullptr;
+    int ref = ExpectedTop(w, &sample);
+    int kind = RibbonKind(w, top, ref);
+    auto vit = std::find_if(verified_.begin(), verified_.end(), [w](const std::pair<HWND, int>& v) { return v.first == w; });
+    if (vit != verified_.end() && vit->second != top) {  // the layout changed since: judge afresh
+        verified_.erase(vit);
+        vit = verified_.end();
+    }
+    bool missing = kind != RIBBON_OK && vit == verified_.end();
+    auto it = std::find_if(repairs_.begin(), repairs_.end(), [w](const Repair& r) { return r.hwnd == w; });
+    if (!missing) {
+        if (it != repairs_.end()) {
+            if (it->attempts > 0) Log(L"The ribbon of window %p is back (after %d repair step(s))", w, it->attempts);
+            repairs_.erase(it);
+        }
+        return;
+    }
+    if (it == repairs_.end()) {  // first seen: the layout must last a moment before anything is done
+        repairs_.push_back({ w, 0, now + kRepairGrace, kind, false });
+        EnsureLayoutTimer();
+        watchAgain_.push_back({ w, now + kRepairGrace + 20 });
+        return;
+    }
+    it->kind = kind;
+    if ((LONG)(now - it->nextAt) < 0) return;
+    if (it->attempts >= kMaxRepairs) {
+        Log(L"The ribbon of window %p is still missing after %d repair steps (%ls; grid at %d px, other windows at "
+            L"%d px); leaving the window as it is",
+            w, it->attempts, KindName(kind), top, ref);
+        if (kind == RIBBON_NO_TITLEBAR && !officeTitleBar_ && g_settings.titleBarSeen) {
+            // Judged only from earlier sessions and nothing helped: do not rely on that any more.
+            g_settings.titleBarSeen = false;
+            g_settings.SaveTitleBarSeen();
+        }
+        verified_.push_back({ w, top });
+        repairs_.erase(it);
+        return;
+    }
+    int step = it->attempts;
+    bool reported = it->reported;
+    enum { NUDGE, SHOW_RIBBON, RESHOW } action = NUDGE;
+    if (kind == RIBBON_NO_TITLEBAR && step > 0) {
+        if (!CanReshow(w)) {  // also covers "Excel is busy": try again in a moment
+            it->nextAt = now + 1000;
+            watchAgain_.push_back({ w, it->nextAt + 20 });
+            EnsureLayoutTimer();
+            return;
+        }
+        const WinHistory& h = History(w);
+        if (h.firstVisible && now - h.firstVisible < kNewWindowCalm) {
+            // A window Excel has only just shown may still be getting its ribbon: give it time.
+            it->nextAt = h.firstVisible + kNewWindowCalm;
+            watchAgain_.push_back({ w, it->nextAt + 20 });
+            return;
+        }
+        action = RESHOW;
+        if (ActiveHwnd() == w && XlmRibbonShown() == 0) action = SHOW_RIBBON;
+    }
+    if (!reported) ReportRibbon(w, kind, top, ref, sample, false);
+    Log(L"The ribbon of window %p is missing (grid at %d px, other windows at %d px, frame %d px): %ls (step %d)", w,
+        top, ref, TopFrameHeight(w),
+        action == SHOW_RIBBON ? L"Excel reports it as hidden; showing it"
+        : action == RESHOW    ? L"showing the window again"
+                              : L"refreshing the layout",
+        step + 1);
+    if (action == SHOW_RIBBON) XlmShowRibbon();
+    else if (action == RESHOW) Reshow(w);
+    else Nudge(w);
+    it = std::find_if(repairs_.begin(), repairs_.end(), [w](const Repair& r) { return r.hwnd == w; });
+    if (it == repairs_.end()) return;
+    it->attempts = step + 1;
+    it->reported = true;
+    it->nextAt = GetTickCount() + kRepairGap[step];
+    watchAgain_.push_back({ w, it->nextAt + 20 });
+    EnsureLayoutTimer();
+}
+
+// "Restore Ribbon" from the tab menu: the strongest repairs right away, then the usual checks.
+void Manager::RestoreRibbon(HWND w) {
+    if (!IsWindow(w) || !IsWindowVisible(w) || IsIconic(w)) return;
+    int top = ContentTop(w);
+    HWND sample = nullptr;
+    int ref = ExpectedTop(w, &sample);
+    int kind = RibbonKind(w, top, ref);
+    Log(L"Restore Ribbon chosen for window %p", w);
+    ReportRibbon(w, kind, top, ref, sample, true);
+    if (ExcelBusy()) {
+        Log(L"Excel is busy; nothing done");
+        MessageBeep(MB_OK);
+        return;
+    }
+    if (ActiveHwnd() == w && XlmRibbonShown() == 0) {
+        Log(L"Excel reports the ribbon of window %p as hidden; showing it", w);
+        XlmShowRibbon();
+    }
+    Reshow(w);
+    Nudge(w);
+    WatchLayout(w);  // judged again shortly; repaired further if still needed
+    restoreCheck_ = w;
+    restoreDue_ = GetTickCount() + 1500;
+    EnsureLayoutTimer();
 }
 
 void Manager::CheckLayouts() {
@@ -1102,43 +1653,53 @@ void Manager::CheckLayouts() {
         }
         unnudge_.erase(unnudge_.begin() + i);
     }
-    // Check watched windows a few times after they were shown.
+    // Quick checks of windows the add-in has just shown, and repairs that are due.
     static const DWORD kDue[] = { 150, 500, 1200, 2500 };
     const int kSteps = (int)(sizeof(kDue) / sizeof(kDue[0]));
+    std::vector<HWND> due;
     for (size_t i = 0; i < layoutWatch_.size();) {
         LayoutWatch& c = layoutWatch_[i];
         bool drop = !IsWindow(c.hwnd);
         if (!drop && now - c.start >= kDue[c.step]) {
-            bool nudging = false;
-            for (const Unnudge& u : unnudge_)
-                if (u.hwnd == c.hwnd) nudging = true;
-            if (!nudging && IsWindowVisible(c.hwnd) && !IsIconic(c.hwnd) && c.nudges < 3 &&
-                RibbonMissing(c.hwnd, c.refTop)) {
-                Log(L"The ribbon of window %p was not laid out (grid at %d px, command bar %d px, expected %d px): "
-                    L"refreshing",
-                    c.hwnd, ContentTop(c.hwnd), TopDockHeight(c.hwnd), std::max(c.refTop, expectedTop_));
-                Nudge(c.hwnd);
-                ++c.nudges;
-            }
+            due.push_back(c.hwnd);
             if (++c.step >= kSteps) drop = true;
         }
         if (drop) layoutWatch_.erase(layoutWatch_.begin() + i);
         else ++i;
     }
-    if (layoutWatch_.empty() && unnudge_.empty() && layoutTimer_) {
+    for (size_t i = 0; i < watchAgain_.size();) {
+        if ((LONG)(now - watchAgain_[i].second) >= 0) {
+            if (std::find(due.begin(), due.end(), watchAgain_[i].first) == due.end()) due.push_back(watchAgain_[i].first);
+            watchAgain_.erase(watchAgain_.begin() + i);
+        } else {
+            ++i;
+        }
+    }
+    for (HWND w : due) CheckRibbon(w, now);
+    if (restoreCheck_ && (LONG)(now - restoreDue_) >= 0) {
+        HWND w = restoreCheck_;
+        restoreCheck_ = nullptr;
+        if (IsWindow(w)) {
+            HWND sample = nullptr;
+            int top = ContentTop(w), ref = ExpectedTop(w, &sample);
+            Log(L"After Restore Ribbon: window %p: %ls (grid at %d px, other windows at %d px, frame %d px)", w,
+                KindName(RibbonKind(w, top, ref)), top, ref, TopFrameHeight(w));
+        }
+    }
+    if (layoutWatch_.empty() && unnudge_.empty() && watchAgain_.empty() && !restoreCheck_ && layoutTimer_) {
         KillTimer(msgWnd_, TIMER_LAYOUT);
         layoutTimer_ = false;
     }
 }
 
-// Runs with every sync (at least once a second): any visible workbook window whose ribbon is
-// missing - whatever the cause, and however late - is refreshed, with growing pauses so a ribbon
-// that is hidden on purpose (e.g. "Auto-hide Ribbon") is not resized over and over.
+// With every sync (at least once a second): every visible workbook window is judged, whatever
+// happened to it and however late.
 void Manager::CheckRibbons(DWORD now) {
-    static const DWORD kPause[] = { 1000, 2000, 4000, 8000, 15000, 30000, 60000 };
-    const int kMaxAttempts = (int)(sizeof(kPause) / sizeof(kPause[0]));
     repairs_.erase(std::remove_if(repairs_.begin(), repairs_.end(), [](const Repair& r) { return !IsWindow(r.hwnd); }),
                    repairs_.end());
+    verified_.erase(std::remove_if(verified_.begin(), verified_.end(),
+                                   [](const std::pair<HWND, int>& v) { return !IsWindow(v.first); }),
+                    verified_.end());
     std::vector<HWND> windows;
     if (Grouping()) {
         for (const GroupInfo& g : groups_)
@@ -1146,33 +1707,10 @@ void Manager::CheckRibbons(DWORD now) {
     } else {
         for (const TabInfo& t : tabs_) windows.push_back(t.hwnd);
     }
-    for (HWND w : windows) {
-        if (!IsWindow(w) || !IsWindowVisible(w) || IsIconic(w) || IsWatched(w)) continue;
-        bool nudging = false;
-        for (const Unnudge& u : unnudge_)
-            if (u.hwnd == w) nudging = true;
-        if (nudging) continue;
-        GroupInfo* g = Grouping() ? FindGroup(GroupOf(w)) : nullptr;
-        bool missing = RibbonMissing(w, g ? g->goodTop : 0);
-        auto it = std::find_if(repairs_.begin(), repairs_.end(), [w](const Repair& r) { return r.hwnd == w; });
-        if (!missing) {
-            if (it != repairs_.end()) {
-                if (it->attempts > 0) Log(L"The ribbon of window %p is back (after %d refreshes)", w, it->attempts);
-                repairs_.erase(it);
-            }
-            continue;
-        }
-        if (it == repairs_.end()) {
-            repairs_.push_back({ w, 0, now });
-            it = repairs_.end() - 1;
-        }
-        if (it->attempts >= kMaxAttempts || (LONG)(now - it->nextAt) < 0) continue;
-        Log(L"The ribbon of window %p is missing (grid at %d px, command bar %d px, expected %d px): refreshing (%d)",
-            w, ContentTop(w), TopDockHeight(w), expectedTop_, it->attempts + 1);
-        Nudge(w);
-        it->nextAt = now + kPause[it->attempts];
-        ++it->attempts;
-    }
+    if (!officeTitleBar_)
+        for (const TabInfo& t : tabs_) LearnTitleBar(t.hwnd);
+    for (HWND w : windows)
+        if (!IsWatched(w)) CheckRibbon(w, now);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1209,11 +1747,12 @@ void Manager::OnFrameDestroying(HWND frame) {
     Snapshot(*g);
     HWND next = Neighbor(gid, frame);
     g->shown = next;
-    if (next) ShowNoActivate(next, *g);
+    if (next) ShowNoActivate(next, *g, L"next tab after a close");
     ScheduleSync(30);
 }
 
 void Manager::OnFrameCreating(HWND frame, CREATESTRUCTW* cs) {
+    if (running_) History(frame).created = GetTickCount();
     if (!running_ || !Grouping() || !cs) return;
     int gid = (lastActive_ && IsWindow(lastActive_)) ? GroupOf(lastActive_) : 0;
     GroupInfo* g = gid ? FindGroup(gid) : nullptr;
@@ -1259,11 +1798,9 @@ void Manager::SetOption(int cmd, bool v) {
     }
     g_settings.Save();
     if (!Grouping()) {  // every workbook window becomes a normal, independent window again
-        int ref = 0;
-        for (const GroupInfo& g : groups_) ref = std::max(ref, g.goodTop);
         std::vector<HWND> back = hidden_;
         ShowAllHidden();
-        for (HWND h : back) WatchLayout(h, ref);
+        for (HWND h : back) WatchLayout(h);
         groups_.clear();
         for (TabInfo& t : tabs_) t.group = 0;
     }
@@ -1393,6 +1930,7 @@ void Manager::ShowAbout(HWND owner) {
                        L"\x2022 Drag tabs to reorder them.\n"
                        L"\x2022 Right-click a tab: Move to New Window, Move to Window, Merge All Windows, ...\n"
                        L"\x2022 Double-click the empty part of the bar for a new workbook.\n"
+                       L"\x2022 Ribbon missing in a window? Right-click a tab > Restore Ribbon in This Window.\n"
                        L"\x2022 Turn the bar on or off on the View tab (Workbook Tabs group).\n\n"
                        L"Log file:\n" +
                        LogPath();
@@ -1502,6 +2040,9 @@ void Manager::Execute(const PendingCmd& c) {
         break;
     case CMD_ABOUT:
         ShowAbout(c.from);
+        break;
+    case CMD_RESTORE_RIBBON:
+        RestoreRibbon(c.from && IsWindow(c.from) ? c.from : c.target);
         break;
     default:
         break;

@@ -40,7 +40,7 @@
 #define WT_NAME     L"Workbook Tabs for Excel"
 #define WT_PROGID   L"WorkbookTabs.Connect"
 #define WT_REGKEY   L"Software\\WorkbookTabs"
-#define WT_VERSION  L"1.1.2"
+#define WT_VERSION  L"1.1.3"
 #define WT_CLSID_STR L"{CC654D52-4670-4117-97E4-ED048A962179}"
 
 extern HINSTANCE g_hInst;
@@ -115,8 +115,10 @@ struct Settings {
     bool dblClickNew = true;    // double-click on empty strip area creates a workbook
     bool verbose = false;       // verbose logging
     int theme = THEME_AUTO;
+    bool titleBarSeen = false;  // Excel was seen drawing its own title bars (ribbon check)
     void Load();
     void Save() const;
+    void SaveTitleBarSeen() const;
 };
 extern Settings g_settings;
 

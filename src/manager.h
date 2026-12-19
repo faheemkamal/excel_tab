@@ -44,7 +44,15 @@ enum Cmd : int {
     CMD_HIDE_TABS,
     CMD_SHOW_TABS,
     CMD_ABOUT,
+    CMD_RESTORE_RIBBON,  // repair the ribbon of the window the menu was opened in
     CMD_ACTIVATED,     // internal: Excel activated a workbook window by itself (Ctrl+Tab, closing, ...)
+};
+
+// What the ribbon check found in a workbook window (manager.cpp, "Ribbon health").
+enum RibbonKind : int {
+    RIBBON_OK = 0,
+    RIBBON_NO_TITLEBAR,  // Windows' own title bar shown: Office's title bar and the ribbon are missing
+    RIBBON_SQUASHED,     // the grid starts clearly higher than in the other workbook windows
 };
 
 // One Host per Excel top-level window (XLMAIN). It subclasses the XLDESK child (the area that
@@ -129,6 +137,7 @@ public:
     void OnFrameActivated(HWND frame);
     void OnFrameMoved(HWND frame);
     void OnFrameUserMove(HWND frame);
+    void OnFrameSizeMove(bool inLoop);
     void OnFrameDestroying(HWND frame);
     void OnFrameCreating(HWND frame, CREATESTRUCTW* cs);
     bool OnHotkey(HWND root, bool next);
@@ -177,33 +186,58 @@ private:
     void SetGroup(HWND h, int id, bool toEnd);
     void Snapshot(GroupInfo& g);
     bool AtPlace(HWND w, const GroupInfo& g) const;
-    void PlaceAndShow(HWND w, const GroupInfo& g);
-    void ShowNoActivate(HWND w, const GroupInfo& g);
-    void SwitchShown(GroupInfo& g, HWND target);
+    bool MayShow(HWND w) const;
+    void PlaceAndShow(HWND w, const GroupInfo& g, const wchar_t* via);
+    void ShowNoActivate(HWND w, const GroupInfo& g, const wchar_t* via);
+    bool SwitchShown(GroupInfo& g, HWND target);
     void HideWindow(HWND h);
     void ShowAllHidden();
     bool IsRecent(HWND h, DWORD now) const;
+    bool IsFresh(HWND h, DWORD now) const;
+    void StartSettle(int gid, HWND w, DWORD now);
     void ShowActive(HWND h);
     void SplitTab(HWND t);
     void MoveTabToGroup(HWND t, int dst);
     void MergeAll(HWND into);
 
-    // Excel sometimes does not lay out the ribbon of a window that is shown again (or maximised
-    // while it is still being created): the grid then starts right below the title bar. Windows
-    // the add-in shows are watched for a moment and, if that happens, resized by one pixel and
-    // back, which makes Excel lay the ribbon out again.
-    struct LayoutWatch { HWND hwnd; int refTop; DWORD start; int step; int nudges; };
+    // Ribbon health: a workbook window that comes up without its ribbon (and Office's title bar),
+    // or with the ribbon area laid out too small, is repaired step by step (see manager.cpp).
+    struct LayoutWatch { HWND hwnd; DWORD start; int step; };
     struct Unnudge { HWND hwnd; int cx, cy; bool zoomed; DWORD due; };
-    struct Repair { HWND hwnd; int attempts; DWORD nextAt; };
+    struct Repair { HWND hwnd; int attempts; DWORD nextAt; int kind; bool reported; };
+    struct WinHistory {  // what happened to a workbook window, for the log
+        HWND hwnd = nullptr;
+        DWORD created = 0;          // 0: before the add-in started
+        DWORD firstVisible = 0;     // first seen on screen
+        bool shownFirstByUs = false;
+        int shows = 0;              // shown by the add-in
+        DWORD lastShown = 0;
+        const wchar_t* lastVia = nullptr;
+        int hides = 0;              // hidden by the add-in
+        int repairs = 0;            // shown again by a ribbon repair
+    };
     static int ContentTop(HWND frame);
-    static int TopDockHeight(HWND frame);
-    bool RibbonMissing(HWND w, int refTop);
+    bool TitleBarKnown() const;
+    bool HasWindowsTitleBar(HWND w) const;
+    void LearnTitleBar(HWND w);
+    int ExpectedTop(HWND w, HWND* sample);
+    int RibbonKind(HWND w, int top, int ref);
     bool IsWatched(HWND w) const;
-    void WatchLayout(HWND w, int refTop);
+    void WatchLayout(HWND w);
     void CheckLayouts();
     void CheckRibbons(DWORD now);
+    void CheckRibbon(HWND w, DWORD now);
+    void RestoreRibbon(HWND w);
+    void ReportRibbon(HWND w, int kind, int top, int ref, HWND sample, bool force);
+    bool CanReshow(HWND w);
+    void Reshow(HWND w);
+    int XlmRibbonShown();
+    bool XlmShowRibbon();
+    void DumpLayout(HWND frame, const wchar_t* label);
     void EnsureLayoutTimer();
     void Nudge(HWND w);
+    WinHistory& History(HWND w);
+    void NoteShown(HWND w, const wchar_t* via);
 
     Disp app_;
     IConnectionPoint* cp_ = nullptr;
@@ -221,8 +255,17 @@ private:
     std::vector<LayoutWatch> layoutWatch_;
     std::vector<Unnudge> unnudge_;
     bool layoutTimer_ = false;
-    std::vector<Repair> repairs_;  // windows whose ribbon is missing, being refreshed with pauses
-    int expectedTop_ = 0;          // where the grid starts in a window whose ribbon is there
+    std::vector<Repair> repairs_;                 // windows whose ribbon is missing, being repaired
+    std::vector<std::pair<HWND, int>> verified_;  // layouts taken as intended (repairs changed nothing)
+    std::vector<std::pair<HWND, DWORD>> watchAgain_;  // ribbon checks due at a given time
+    std::vector<WinHistory> history_;
+    int reports_ = 0;                             // detailed ribbon reports written this session
+    bool officeTitleBar_ = false;                 // seen this session: Excel draws its own title bars
+    HWND restoreCheck_ = nullptr;                 // Restore Ribbon: log the result at restoreDue_
+    DWORD restoreDue_ = 0;
+    HWND awaitHwnd_ = nullptr;                    // active window Excel has not shown yet
+    DWORD awaitSince_ = 0;
+    bool sizeMove_ = false;                       // the user is moving / sizing an Excel window
     std::vector<std::pair<HWND, int>> createdIn_;    // new window -> group it was created for
     std::vector<std::pair<HWND, int>> attachFailures_;
     std::vector<std::pair<HWND, std::vector<DWORD>>> hideLog_;  // to detect fighting with Excel

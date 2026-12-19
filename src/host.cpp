@@ -26,6 +26,8 @@ LRESULT CALLBACK FrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR i
         } catch (...) {
         }
     }
+    if (msg == WM_ENTERSIZEMOVE) g_mgr.OnFrameSizeMove(true);
+    if (msg == WM_EXITSIZEMOVE) g_mgr.OnFrameSizeMove(false);
     if (msg == WM_ENTERSIZEMOVE || msg == WM_NCLBUTTONDBLCLK || msg == WM_SYSCOMMAND) {
         UINT sc = (UINT)(wp & 0xFFF0);
         if (msg != WM_SYSCOMMAND || sc == SC_MOVE || sc == SC_SIZE || sc == SC_MAXIMIZE || sc == SC_RESTORE ||
