@@ -242,7 +242,10 @@ void Manager::Stop(bool restoreWindows) {
     reports_ = 0;
     officeTitleBar_ = false;
     restoreCheck_ = nullptr;
+    escalate_ = nullptr;
     awaitHwnd_ = nullptr;
+    if (focusWnd_) DestroyWindow(focusWnd_);
+    focusWnd_ = nullptr;
     sizeMove_ = false;
     tabs_.clear();
     pending_.clear();
@@ -751,47 +754,90 @@ bool Manager::AtPlace(HWND w, const GroupInfo& g) const {
     return EqualRect(&r, &g.rect) != FALSE;
 }
 
-// Shows (and activates) a window exactly where its group is.
+// Shows (and activates) a window exactly where its group is. A hidden window is first put on
+// screen without being activated, and activated once it is visible: Excel sets up a window's
+// ribbon (and Office's title bar) when the window is activated while Excel knows that it is on
+// screen. Showing and activating it in one step - Windows activates a window half-way through
+// showing it - left windows without their ribbon.
 void Manager::PlaceAndShow(HWND w, const GroupInfo& g, const wchar_t* via) {
     if (!MayShow(w)) {
         LogV(L"Not showing window %p (%ls): Excel has not shown it yet", w, via);
         return;
     }
     bool wasVisible = IsWindowVisible(w) != FALSE;
+    bool wasIconic = IsIconic(w) != FALSE;
+    bool activeBefore = GetActiveWindow() == w;  // Excel activated it while it was hidden
     placing_ = true;
     DisableTransitions(w);
+    if (!wasVisible) ShowQuietly(w, g);
     if (g.hasPlace) {
-        WINDOWPLACEMENT p = g.place;
-        p.length = sizeof(p);
-        p.flags = 0;
-        p.showCmd = g.maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
-        SetWindowPlacement(w, &p);
         if (g.maximized) {
             HMONITOR want = MonitorFromRect(&g.rect, MONITOR_DEFAULTTONEAREST);
             if (MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) != want) {
                 MONITORINFO mi = {};
                 mi.cbSize = sizeof(mi);
                 if (GetMonitorInfoW(want, &mi)) {
-                    ShowWindow(w, SW_RESTORE);
+                    if (IsZoomed(w) || IsIconic(w)) ShowWindow(w, SW_SHOWNOACTIVATE);
                     SetWindowPos(w, nullptr, mi.rcWork.left, mi.rcWork.top, mi.rcWork.right - mi.rcWork.left,
                                  mi.rcWork.bottom - mi.rcWork.top, SWP_NOZORDER | SWP_NOACTIVATE);
-                    ShowWindow(w, SW_MAXIMIZE);
                 }
             }
+            if (!IsZoomed(w)) ShowWindow(w, SW_MAXIMIZE);  // it is on screen: activating it here is fine
         } else {
+            if (IsZoomed(w) || IsIconic(w)) {
+                WINDOWPLACEMENT p = g.place;
+                p.length = sizeof(p);
+                p.flags = 0;
+                p.showCmd = SW_SHOWNOACTIVATE;
+                SetWindowPlacement(w, &p);
+            }
             RECT r;
             GetWindowRect(w, &r);
             if (!EqualRect(&r, &g.rect))
                 SetWindowPos(w, nullptr, g.rect.left, g.rect.top, g.rect.right - g.rect.left,
                              g.rect.bottom - g.rect.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         }
-    } else {
-        ShowWindow(w, IsIconic(w) ? SW_RESTORE : SW_SHOW);
+    } else if (IsIconic(w)) {
+        ShowWindow(w, SW_SHOWNOACTIVATE);
+    }
+    if (!wasVisible || wasIconic) {
+        if (GetActiveWindow() != w) {
+            SetActiveWindow(w);
+            SetForegroundWindow(w);
+        } else if (activeBefore) {
+            Reactivate(w);  // it was activated while hidden: once more, now that it is on screen
+        } else {
+            SetForegroundWindow(w);
+        }
     }
     placing_ = false;
     hidden_.erase(std::remove(hidden_.begin(), hidden_.end(), w), hidden_.end());
     if (!wasVisible) NoteShown(w, via);
     WatchLayout(w);
+}
+
+// Puts a hidden window on screen without activating it, right behind the window it replaces (which
+// covers it until it is activated), in its group's place as far as that can be done while it is
+// hidden (a window can only be maximised while it is shown).
+void Manager::ShowQuietly(HWND w, const GroupInfo& g) {
+    HWND front = (g.shown && g.shown != w && IsWindowVisible(g.shown) && !IsIconic(g.shown)) ? g.shown : nullptr;
+    if (front) SetWindowPos(w, front, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    if (g.hasPlace && !g.maximized && (IsZoomed(w) || IsIconic(w))) {
+        WINDOWPLACEMENT p = g.place;
+        p.length = sizeof(p);
+        p.flags = 0;
+        p.showCmd = SW_SHOWNOACTIVATE;  // restored, at the group's place, not activated
+        SetWindowPlacement(w, &p);
+        return;
+    }
+    if (g.hasPlace && !g.maximized && !IsZoomed(w) && !IsIconic(w)) {
+        RECT r;
+        GetWindowRect(w, &r);
+        if (!EqualRect(&r, &g.rect))
+            SetWindowPos(w, nullptr, g.rect.left, g.rect.top, g.rect.right - g.rect.left, g.rect.bottom - g.rect.top,
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);  // still hidden: moves invisibly
+    }
+    ShowWindow(w, IsIconic(w) ? SW_SHOWNOACTIVATE : SW_SHOWNA);
 }
 
 // Shows a hidden window of a group without activating it (used while Excel closes a window).
@@ -1053,7 +1099,7 @@ void Manager::MoveTabToGroup(HWND t, int dst) {
     if (next) {
         if (GroupInfo* g = FindGroup(src)) {  // the old window keeps showing a tab
             g->shown = next;
-            ShowNoActivate(next, *g, L"next tab after Move to Window");
+            PlaceAndShow(next, *g, L"next tab after Move to Window");
         }
     }
     if (GroupInfo* gd = FindGroup(dst)) {
@@ -1094,16 +1140,21 @@ void Manager::MergeAll(HWND into) {
 // ("squashed"). Visible workbook windows are checked right after the add-in shows them and with
 // every sync (about once a second); a wrong layout has to last a moment before anything is done.
 // The repairs are spaced out further each time and limited in number:
-//   - squashed: the window is resized by one pixel and back, so Excel lays it out again;
-//   - no title bar: the same first; then Excel's own "show ribbon" command if Excel reports the
-//     ribbon of that window as hidden, otherwise the window is hidden for an instant and shown
-//     again behind a picture of itself, so nothing blinks.
+//   - squashed: the window is resized by one pixel and back, so Excel lays it out again (once it is
+//     also activated anew);
+//   - no title bar: the window is activated anew while it is on screen (an inactive window for an
+//     instant, behind a picture of the screen); if that is not enough, it is hidden for an instant
+//     and shown again behind a picture of itself - but not while Excel is in cut/copy mode, which
+//     hiding the window the user works in would end.
+// The add-in never asks Excel to evaluate anything for this (Excel 4.0 macro functions such as
+// GET.TOOLBAR could end up in a worksheet cell).
 // A layout the repairs do not change is in the end taken as intended (for example Auto-hide
 // Ribbon). "Restore Ribbon" on the tab menu starts the repairs again by hand. The first few cases
 // in a session are described in detail in the log.
 
 namespace {
 const wchar_t kCoverClass[] = L"WorkbookTabsCover";
+const wchar_t kFocusClass[] = L"WorkbookTabsFocus";
 const DWORD kRepairGrace = 250;                                     // a wrong layout must last this long
 const DWORD kRepairGap[] = { 400, 1000, 2000, 4000, 8000, 16000 };  // pause after each attempt
 const int kMaxRepairs = (int)(sizeof(kRepairGap) / sizeof(kRepairGap[0]));
@@ -1383,13 +1434,95 @@ void Manager::Nudge(HWND w) {
     EnsureLayoutTimer();  // CheckLayouts gives the window its size back
 }
 
-// Showing a window again changes activation for an instant, so only do it while the user is
-// working in that Excel window (or it is not the active one), not while a cell is being edited,
-// a dialog is open, the mouse button is down or the window is being moved.
-bool Manager::CanReshow(HWND w) {
+// Repairs change activation for an instant, so they wait until the user works in Excel (not in
+// another program), no cell is being edited, no dialog is open, no mouse button is down and no
+// window is being moved or sized.
+bool Manager::CanRepair() {
     if (sizeMove_ || (GetKeyState(VK_LBUTTON) & 0x8000) || (GetKeyState(VK_RBUTTON) & 0x8000)) return false;
-    if (GetActiveWindow() == w && GetForegroundWindow() != w) return false;
+    HWND fg = GetForegroundWindow();
+    if (!fg || GetWindowThreadProcessId(fg, nullptr) != GetCurrentThreadId()) return false;
     return !ExcelBusy();
+}
+
+// Excel's cut/copy mode: cells have been copied or cut and can still be pasted.
+bool Manager::CutCopyActive() {
+    HRESULT hr = S_OK;
+    long mode = app_.GetLong(L"CutCopyMode", 0, &hr);
+    return SUCCEEDED(hr) && mode != 0;
+}
+
+// A hidden window of the add-in that can hold the activation for an instant.
+HWND Manager::FocusWindow() {
+    if (focusWnd_ && IsWindow(focusWnd_)) return focusWnd_;
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = g_hInst;
+        wc.lpszClassName = kFocusClass;
+        registered = RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+    }
+    focusWnd_ = registered ? CreateWindowExW(WS_EX_TOOLWINDOW, kFocusClass, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr,
+                                             g_hInst, nullptr)
+                           : nullptr;
+    return focusWnd_;
+}
+
+// Activates <w> anew while it is on screen: Excel sets up a window's ribbon when the window is
+// activated while visible. In between, the activation rests on a hidden window of the add-in for
+// an instant; no Excel window is hidden, so Excel's cut/copy mode is kept.
+void Manager::Reactivate(HWND w) {
+    HWND f = FocusWindow();
+    HWND cover = nullptr;
+    if (f) SetActiveWindow(f);
+    if (!f || GetActiveWindow() != f) {  // could not activate the hidden window: use a visible one
+        RECT r;
+        GetWindowRect(w, &r);
+        cover = CreateCover(r);
+        if (cover) {
+            HWND above = GetWindow(w, GW_HWNDPREV);
+            SetWindowPos(cover, above ? above : HWND_TOP, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+            UpdateWindow(cover);
+            SetActiveWindow(cover);
+        }
+    }
+    SetActiveWindow(w);
+    SetForegroundWindow(w);
+    if (cover) DestroyWindow(cover);
+    History(w).repairs++;
+}
+
+// Activates a window that is not the active one for an instant, then the window the user works in
+// again - behind a picture of the screen, so nothing seems to move.
+void Manager::Visit(HWND w) {
+    HWND back = GetActiveWindow();
+    if (!back || back == w || !IsWindowVisible(back)) {
+        Reactivate(w);
+        return;
+    }
+    RECT r, rb;
+    GetWindowRect(w, &r);
+    GetWindowRect(back, &rb);
+    UnionRect(&r, &r, &rb);
+    HWND cover = CreateCover(r);
+    placing_ = true;
+    if (cover) {
+        SetWindowPos(cover, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+        UpdateWindow(cover);
+        DwmFlushNow();
+    }
+    SetActiveWindow(w);
+    SetActiveWindow(back);
+    SetForegroundWindow(back);
+    RedrawWindow(w, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    RedrawWindow(back, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    DwmFlushNow();
+    placing_ = false;
+    if (cover) DestroyWindow(cover);
+    History(w).repairs++;
 }
 
 // Hides the window for an instant and shows it again, which makes Excel set up its ribbon again.
@@ -1419,38 +1552,6 @@ void Manager::Reshow(HWND w) {
     placing_ = false;
     if (cover) DestroyWindow(cover);
     History(w).repairs++;
-}
-
-// GET.TOOLBAR(7, "Ribbon"): does Excel show the ribbon of the active window? 1 yes, 0 no,
-// -1 unknown (for example when Excel 4.0 macros are switched off).
-int Manager::XlmRibbonShown() {
-    VARIANT a;
-    VariantInit(&a);
-    a.vt = VT_BSTR;
-    a.bstrVal = SysAllocString(L"GET.TOOLBAR(7,\"Ribbon\")");
-    VARIANT r;
-    VariantInit(&r);
-    HRESULT hr = app_.Call(L"ExecuteExcel4Macro", 1, &a, &r);
-    VariantClear(&a);
-    int shown = -1;
-    if (SUCCEEDED(hr) && r.vt == VT_BOOL) shown = r.boolVal ? 1 : 0;
-    VariantClear(&r);
-    return shown;
-}
-
-// SHOW.TOOLBAR("Ribbon", TRUE): Excel's own command to show the ribbon of the active window.
-bool Manager::XlmShowRibbon() {
-    VARIANT a;
-    VariantInit(&a);
-    a.vt = VT_BSTR;
-    a.bstrVal = SysAllocString(L"SHOW.TOOLBAR(\"Ribbon\",TRUE)");
-    VARIANT r;
-    VariantInit(&r);
-    HRESULT hr = app_.Call(L"ExecuteExcel4Macro", 1, &a, &r);
-    VariantClear(&a);
-    VariantClear(&r);
-    if (FAILED(hr)) Log(L"Excel's show-ribbon command failed (0x%08lX)", (unsigned long)hr);
-    return SUCCEEDED(hr);
 }
 
 void Manager::DumpLayout(HWND frame, const wchar_t* label) {
@@ -1503,15 +1604,12 @@ void Manager::ReportRibbon(HWND w, int kind, int top, int ref, HWND sample, bool
         HWND aw = ActiveHwnd();
         HRESULT hr = S_OK;
         bool full = app_.GetBool(L"DisplayFullScreen", false, &hr);
-        const wchar_t* ribbon = L"not asked (not the active window)";
-        if (aw == w) {
-            int x = XlmRibbonShown();
-            ribbon = x == 1 ? L"shown" : x == 0 ? L"HIDDEN" : L"unknown";
-        }
         Disp bar = ItemByName(app_.GetObj(L"CommandBars"), L"Ribbon");
         long height = bar ? bar.GetLong(L"Height", -1) : -1;
-        Log(L"  Excel: %ls the active window; full screen %ls; ribbon %ls; CommandBars(\"Ribbon\") %ls, height %ld",
-            aw == w ? L"it is" : L"it is not", SUCCEEDED(hr) ? (full ? L"on" : L"off") : L"unknown", ribbon,
+        Log(L"  Excel: %ls the active window (%ls in Windows); full screen %ls; cut/copy mode %ls; "
+            L"CommandBars(\"Ribbon\") %ls, height %ld",
+            aw == w ? L"it is" : L"it is not", GetActiveWindow() == w ? L"active" : L"not active",
+            SUCCEEDED(hr) ? (full ? L"on" : L"off") : L"unknown", CutCopyActive() ? L"on" : L"off",
             bar ? L"found" : L"not found", height);
     }
     const WinHistory& h = History(w);
@@ -1550,7 +1648,7 @@ void Manager::CheckRibbon(HWND w, DWORD now) {
         return;
     }
     if (it == repairs_.end()) {  // first seen: the layout must last a moment before anything is done
-        repairs_.push_back({ w, 0, now + kRepairGrace, kind, false });
+        repairs_.push_back({ w, 0, now + kRepairGrace, kind, false, false });
         EnsureLayoutTimer();
         watchAgain_.push_back({ w, now + kRepairGrace + 20 });
         return;
@@ -1572,9 +1670,10 @@ void Manager::CheckRibbon(HWND w, DWORD now) {
     }
     int step = it->attempts;
     bool reported = it->reported;
-    enum { NUDGE, SHOW_RIBBON, RESHOW } action = NUDGE;
-    if (kind == RIBBON_NO_TITLEBAR && step > 0) {
-        if (!CanReshow(w)) {  // also covers "Excel is busy": try again in a moment
+    bool active = GetActiveWindow() == w;
+    enum { NUDGE, REACTIVATE, VISIT, RESHOW } action = NUDGE;
+    if (kind == RIBBON_NO_TITLEBAR) {
+        if (!CanRepair()) {  // try again in a moment
             it->nextAt = now + 1000;
             watchAgain_.push_back({ w, it->nextAt + 20 });
             EnsureLayoutTimer();
@@ -1585,21 +1684,50 @@ void Manager::CheckRibbon(HWND w, DWORD now) {
             // A window Excel has only just shown may still be getting its ribbon: give it time.
             it->nextAt = h.firstVisible + kNewWindowCalm;
             watchAgain_.push_back({ w, it->nextAt + 20 });
+            EnsureLayoutTimer();
             return;
         }
-        action = RESHOW;
-        if (ActiveHwnd() == w && XlmRibbonShown() == 0) action = SHOW_RIBBON;
+        if (!active) {
+            action = VISIT;
+        } else if (step == 0) {
+            action = REACTIVATE;
+        } else if (CutCopyActive()) {
+            // Hiding the window the user works in would end Excel's cut/copy mode (what was copied
+            // could not be pasted any more): only gentle steps until nothing is copied.
+            if (step == 1) {
+                action = REACTIVATE;
+            } else {
+                if (!it->waitLogged) {
+                    Log(L"The ribbon of window %p is still missing; waiting until nothing is copied (Excel's "
+                        L"cut/copy mode) before showing the window again",
+                        w);
+                    it->waitLogged = true;
+                }
+                it->nextAt = now + 2000;
+                watchAgain_.push_back({ w, it->nextAt + 20 });
+                EnsureLayoutTimer();
+                return;
+            }
+        } else {
+            action = RESHOW;
+        }
+    } else if (step == 1 && active && CanRepair()) {
+        action = REACTIVATE;
     }
     if (!reported) ReportRibbon(w, kind, top, ref, sample, false);
-    Log(L"The ribbon of window %p is missing (grid at %d px, other windows at %d px, frame %d px): %ls (step %d)", w,
-        top, ref, TopFrameHeight(w),
-        action == SHOW_RIBBON ? L"Excel reports it as hidden; showing it"
-        : action == RESHOW    ? L"showing the window again"
-                              : L"refreshing the layout",
-        step + 1);
-    if (action == SHOW_RIBBON) XlmShowRibbon();
-    else if (action == RESHOW) Reshow(w);
-    else Nudge(w);
+    bool copying = CutCopyActive();
+    static const wchar_t* const kActionName[] = { L"refreshing the layout", L"activating the window again",
+                                                  L"activating the window for a moment",
+                                                  L"showing the window again" };
+    Log(L"The ribbon of window %p is missing (grid at %d px, other windows at %d px, frame %d px): %ls (step %d)%ls",
+        w, top, ref, TopFrameHeight(w), kActionName[action], step + 1, copying ? L"; cut/copy mode on" : L"");
+    switch (action) {
+    case REACTIVATE: Reactivate(w); break;
+    case VISIT: Visit(w); break;
+    case RESHOW: Reshow(w); break;
+    default: Nudge(w); break;
+    }
+    if (copying && !CutCopyActive()) Log(L"Excel's cut/copy mode ended during that step");
     it = std::find_if(repairs_.begin(), repairs_.end(), [w](const Repair& r) { return r.hwnd == w; });
     if (it == repairs_.end()) return;
     it->attempts = step + 1;
@@ -1609,7 +1737,8 @@ void Manager::CheckRibbon(HWND w, DWORD now) {
     EnsureLayoutTimer();
 }
 
-// "Restore Ribbon" from the tab menu: the strongest repairs right away, then the usual checks.
+// "Restore Ribbon" from the tab menu: the window is activated anew right away; if the ribbon is
+// still missing a moment later, the window is hidden for an instant and shown again.
 void Manager::RestoreRibbon(HWND w) {
     if (!IsWindow(w) || !IsWindowVisible(w) || IsIconic(w)) return;
     int top = ContentTop(w);
@@ -1623,15 +1752,12 @@ void Manager::RestoreRibbon(HWND w) {
         MessageBeep(MB_OK);
         return;
     }
-    if (ActiveHwnd() == w && XlmRibbonShown() == 0) {
-        Log(L"Excel reports the ribbon of window %p as hidden; showing it", w);
-        XlmShowRibbon();
-    }
-    Reshow(w);
-    Nudge(w);
-    WatchLayout(w);  // judged again shortly; repaired further if still needed
+    Reactivate(w);
+    DWORD now = GetTickCount();
+    escalate_ = w;
+    escalateDue_ = now + 400;
     restoreCheck_ = w;
-    restoreDue_ = GetTickCount() + 1500;
+    restoreDue_ = now + 1500;
     EnsureLayoutTimer();
 }
 
@@ -1676,6 +1802,21 @@ void Manager::CheckLayouts() {
         }
     }
     for (HWND w : due) CheckRibbon(w, now);
+    if (escalate_ && (LONG)(now - escalateDue_) >= 0) {
+        HWND w = escalate_;
+        escalate_ = nullptr;
+        if (IsWindow(w) && IsWindowVisible(w) && !IsIconic(w)) {
+            HWND sample = nullptr;
+            int top = ContentTop(w), ref = ExpectedTop(w, &sample);
+            if (RibbonKind(w, top, ref) != RIBBON_OK) {
+                Log(L"Restore Ribbon: still missing in window %p; showing the window again%ls", w,
+                    CutCopyActive() ? L" (this ends Excel's cut/copy mode)" : L"");
+                Reshow(w);
+                Nudge(w);
+            }
+            WatchLayout(w);
+        }
+    }
     if (restoreCheck_ && (LONG)(now - restoreDue_) >= 0) {
         HWND w = restoreCheck_;
         restoreCheck_ = nullptr;
@@ -1686,7 +1827,7 @@ void Manager::CheckLayouts() {
                 KindName(RibbonKind(w, top, ref)), top, ref, TopFrameHeight(w));
         }
     }
-    if (layoutWatch_.empty() && unnudge_.empty() && watchAgain_.empty() && !restoreCheck_ && layoutTimer_) {
+    if (layoutWatch_.empty() && unnudge_.empty() && watchAgain_.empty() && !restoreCheck_ && !escalate_ && layoutTimer_) {
         KillTimer(msgWnd_, TIMER_LAYOUT);
         layoutTimer_ = false;
     }

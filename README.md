@@ -20,7 +20,7 @@ It is a small native add-in (two DLLs, about 300 KB each, no .NET or other runti
 
 ## Install
 
-1. Download `release/WorkbookTabs-1.1.3.zip` from this repository and **extract it**
+1. Download `release/WorkbookTabs-1.1.4.zip` from this repository and **extract it**
    (right-click → *Extract All…*).
 2. Close Excel.
 3. Double-click **`Install.cmd`** in the extracted folder.
@@ -101,16 +101,25 @@ of your Excel windows. Switching single-window mode off or disabling the add-in 
 workbook window again.
 
 **The ribbon and the title bar icons are missing in a window** (a plain Windows title bar, with
-the formula bar right under it): this can happen when an Excel window is put on screen before
-Excel has finished setting it up. Since 1.1.3 the add-in never shows a window that Excel has not
-shown yet - it waits for Excel. As a safety net it checks every visible workbook window about once
-a second and repairs a window that has lost its ribbon: first it makes Excel redo the layout
-(resizing the window by one pixel and back), then it uses Excel's own show-ribbon command if Excel
-reports the ribbon as hidden, or else hides the window for an instant and shows it again (behind
-a picture of itself, so nothing blinks). Right-click any tab > **Restore Ribbon in This Window**
-does the same on demand. The log file describes the first few cases in detail ("Ribbon report
-for window ..."). If the ribbon still stays missing, please send the log file; switching
-single-window mode off avoids hiding and re-showing windows altogether.
+the formula bar right under it): Excel takes down the ribbon of a hidden window and puts it back
+only when the window is activated after it is on screen again. Showing a window and activating it
+in one step does not count (Windows activates a window half-way through showing it). Since 1.1.4
+the add-in shows a workbook window first and activates it afterwards, and it never shows a window
+Excel has not shown yet. As a safety net it checks every visible workbook window about once a
+second; a window that has lost its ribbon is activated anew, without hiding it, so whatever you
+copied can still be pasted. Only if that is not enough, and only while nothing is copied (no
+"marching ants"), it hides the window for an instant and shows it again (behind a picture of
+itself, so nothing blinks). Right-click any tab > **Restore Ribbon in This Window** does this on
+demand. The log file describes the first few cases in detail ("Ribbon report for window ...").
+If the ribbon still goes missing, please send the log file; switching single-window mode off
+avoids hiding and re-showing windows altogether.
+
+**Cells showing `#NAME?` with the formula `=GET.TOOLBAR(7,"Ribbon")`**: version 1.1.3 asked
+Excel about the ribbon with an old Excel 4.0 macro function, and Excel sometimes wrote that into
+the active cell instead. 1.1.4 no longer asks Excel anything like that. To find such cells in a
+workbook: Ctrl+F → *Options* → *Within: Workbook*, *Look in: Formulas* → find `TOOLBAR`. Put the
+original contents back; with AutoSave on, *File → Info → Version History* has the earlier
+versions of the file.
 
 **Ctrl+Alt+Left / Right does nothing**: finish editing the cell first (Enter or Esc); tabs do
 not switch while a cell is being edited. On some PCs the graphics driver uses Ctrl+Alt+arrow
@@ -153,7 +162,7 @@ Windows with [MSYS2](https://www.msys2.org/) (`pacman -S mingw-w64-x86_64-gcc mi
 
 ```bash
 ./build.sh      # -> build/x64/WorkbookTabs64.dll and build/x86/WorkbookTabs32.dll
-./package.sh    # -> release/WorkbookTabs-1.1.3.zip (DLLs + installer)
+./package.sh    # -> release/WorkbookTabs-1.1.4.zip (DLLs + installer)
 ```
 
 ### Tests
@@ -167,14 +176,17 @@ windows, presses Ctrl+Alt+arrow keys (as real keyboard input), simulates Excel a
 showing and moving windows by itself, and checks the results. Like Office, the fake Excel draws
 its own title bar as part of the ribbon, and it builds new windows hidden before showing them: a
 window that something else shows before Excel does never gets its ribbon (Windows' plain title
-bar appears instead). It also simulates a window losing its title bar and ribbon later, Excel
-reporting the ribbon as hidden (the Excel 4 macro functions `GET.TOOLBAR` / `SHOW.TOOLBAR`), a
+bar appears instead). It behaves the way a real Excel's log showed: hiding a window takes its
+ribbon down, and only an activation after Excel has seen the window shown puts it back; hiding
+the active window ends cut/copy mode. The tests check that every window the add-in shows has its
+ribbon, that whatever was copied survives switching tabs and ribbon repairs, and that the add-in
+never runs Excel 4.0 macro functions. They also simulate a window losing its ribbon later, a
 window nothing can repair, a ribbon left un-laid-out (right after a window is shown again, much
 later, or until Excel is ready after a delay) and a ribbon hidden on purpose that must be left
 alone. It also runs in a "pessimistic"
 mode where the host ignores the reserved band when sizing the grid. `test/run-wine-tests.sh`
 runs everything under Wine on Linux.
 
-Current result: **328 of 328 checks pass** for both the 64-bit and the 32-bit DLL, in both modes.
+Current result: **340 of 340 checks pass** for both the 64-bit and the 32-bit DLL, in both modes.
 The harness models Excel's documented window structure and object model; it is not Excel itself,
 so please report anything that behaves differently in real Excel (with the log file).

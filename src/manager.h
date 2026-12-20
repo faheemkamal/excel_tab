@@ -189,6 +189,7 @@ private:
     bool MayShow(HWND w) const;
     void PlaceAndShow(HWND w, const GroupInfo& g, const wchar_t* via);
     void ShowNoActivate(HWND w, const GroupInfo& g, const wchar_t* via);
+    void ShowQuietly(HWND w, const GroupInfo& g);
     bool SwitchShown(GroupInfo& g, HWND target);
     void HideWindow(HWND h);
     void ShowAllHidden();
@@ -204,7 +205,7 @@ private:
     // or with the ribbon area laid out too small, is repaired step by step (see manager.cpp).
     struct LayoutWatch { HWND hwnd; DWORD start; int step; };
     struct Unnudge { HWND hwnd; int cx, cy; bool zoomed; DWORD due; };
-    struct Repair { HWND hwnd; int attempts; DWORD nextAt; int kind; bool reported; };
+    struct Repair { HWND hwnd; int attempts; DWORD nextAt; int kind; bool reported; bool waitLogged; };
     struct WinHistory {  // what happened to a workbook window, for the log
         HWND hwnd = nullptr;
         DWORD created = 0;          // 0: before the add-in started
@@ -229,10 +230,12 @@ private:
     void CheckRibbon(HWND w, DWORD now);
     void RestoreRibbon(HWND w);
     void ReportRibbon(HWND w, int kind, int top, int ref, HWND sample, bool force);
-    bool CanReshow(HWND w);
+    bool CanRepair();
+    bool CutCopyActive();
+    HWND FocusWindow();
+    void Reactivate(HWND w);
+    void Visit(HWND w);
     void Reshow(HWND w);
-    int XlmRibbonShown();
-    bool XlmShowRibbon();
     void DumpLayout(HWND frame, const wchar_t* label);
     void EnsureLayoutTimer();
     void Nudge(HWND w);
@@ -263,6 +266,9 @@ private:
     bool officeTitleBar_ = false;                 // seen this session: Excel draws its own title bars
     HWND restoreCheck_ = nullptr;                 // Restore Ribbon: log the result at restoreDue_
     DWORD restoreDue_ = 0;
+    HWND escalate_ = nullptr;                     // Restore Ribbon: show the window again if still needed
+    DWORD escalateDue_ = 0;
+    HWND focusWnd_ = nullptr;                     // hidden window that holds the activation for an instant
     HWND awaitHwnd_ = nullptr;                    // active window Excel has not shown yet
     DWORD awaitSince_ = 0;
     bool sizeMove_ = false;                       // the user is moving / sizing an Excel window

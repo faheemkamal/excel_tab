@@ -1,4 +1,4 @@
-Workbook Tabs for Excel 1.1.3
+Workbook Tabs for Excel 1.1.4
 =============================
 
 Tabs for your open workbooks in Excel for Windows (Excel 2013 - Microsoft 365,
@@ -36,11 +36,18 @@ ONE WINDOW, AND TAB GROUPS (single-window mode, on by default)
   Merge All Windows Into This One brings everything back together.
 
 RIBBON MISSING IN A WINDOW? (plain Windows title bar, no ribbon)
-  The add-in now waits until Excel has finished setting up a new window before
-  it shows it, and checks every window about once a second: a window that has
-  lost its ribbon is repaired automatically. You can also right-click any tab >
-  Restore Ribbon in This Window. If it ever stays missing, please send the log
-  file (path below).
+  The add-in now shows a workbook window first and activates it afterwards -
+  the order in which Excel puts the ribbon back - and checks every window about
+  once a second: a window that has lost its ribbon is activated anew, so what
+  you copied can still be pasted. You can also right-click any tab > Restore
+  Ribbon in This Window. If it still happens, please send the log file (path
+  below).
+
+CELLS SHOWING #NAME? WITH =GET.TOOLBAR(7,"Ribbon")?
+  Version 1.1.3 could write this formula into the active cell while it repaired
+  a ribbon. 1.1.4 does not. Find such cells with Ctrl+F > Options > Within:
+  Workbook, Look in: Formulas, find: TOOLBAR - and put the original contents
+  back (with AutoSave: File > Info > Version History).
 
 NO TABS?
   Excel > File > Options > Add-ins > Manage: COM Add-ins > Go...

@@ -193,9 +193,14 @@ struct FakeWindow : DispObj {
     bool titleBar = true;
     bool building = false;      // Excel is still setting the window up; it shows it when ready
     bool shownEarly = false;    // something else showed it before Excel did
-    bool xlmHidden = false;     // Excel's own state says "ribbon hidden" (SHOW.TOOLBAR FALSE)
     bool wasHidden = false;     // hidden since it was last shown
     int hides = 0;              // WM_SHOWWINDOW(FALSE) received
+    // What the log of a real Excel showed: hiding a window takes its ribbon down; the ribbon comes
+    // back when the window is activated after Excel has seen it shown (WM_WINDOWPOSCHANGED with
+    // SWP_SHOWWINDOW). An activation that happens half-way through showing does not count.
+    bool shownFlag = false;     // Excel's own idea of "on screen"
+    bool docksDown = false;     // ribbon taken down because the window was hidden
+    bool stuck = false;         // test: nothing brings this window's ribbon back
 };
 struct FakeWorkbook : DispObj {
     std::wstring name, path;
@@ -266,8 +271,8 @@ static DWORD g_ribbonReadyMs = 0;   // the ribbon can only be laid out this long
 static int g_formulaH = 24;
 static DWORD g_buildMs = 150;       // how long Excel takes to set up a new window before showing it
 static bool g_excelShowing = false; // Excel itself is showing a window right now
-static bool g_reshowFixes = true;   // a window without its title bar gets it back when shown again
-static int g_xlmGets = 0, g_xlmShows = 0;
+static int g_xlmCalls = 0;          // Application.ExecuteExcel4Macro calls (must stay 0)
+static int g_cutCopy = 0;           // Application.CutCopyMode: 1 = cells copied (marching ants)
 
 STDMETHODIMP ConnPoint::GetConnectionPointContainer(IConnectionPointContainer** pp) { *pp = &app->cpc; return S_OK; }
 STDMETHODIMP ConnPoint::Advise(IUnknown* sink, DWORD* cookie) {
@@ -417,14 +422,15 @@ static LRESULT CALLBACK FrameProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             if (!wp) {
                 w->hides++;
                 w->wasHidden = true;
+                if (g_app->active == w) g_cutCopy = 0;  // Excel ends cut/copy mode when its active window is hidden
+                w->docksDown = true;                    // and takes the ribbon of a hidden window down
+                if (w->titleBar) DetachTitleBar(w);
             } else if (w->building && !g_excelShowing) {
                 // Shown before Excel has set it up: it never gets its ribbon and title bar.
                 w->shownEarly = true;
                 PostMessageW(h, WM_APP + 10, 0, 0);
-            } else if (w->wasHidden) {
+            } else {
                 w->wasHidden = false;
-                if (!w->titleBar && !w->xlmHidden && g_reshowFixes && !w->building)
-                    PostMessageW(h, WM_APP + 9, 0, 0);  // shown again: Excel sets the ribbon up again
             }
         }
         if (wp && g_flakyRibbon) {
@@ -442,9 +448,19 @@ static LRESULT CALLBACK FrameProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_APP + 8:
         LayoutFrame(h);
         return 0;
+    case WM_WINDOWPOSCHANGED:
+        if (FakeWindow* w = WindowFromFrame(h)) {
+            const WINDOWPOS* pos = reinterpret_cast<const WINDOWPOS*>(lp);
+            if (pos->flags & SWP_SHOWWINDOW) w->shownFlag = true;
+            if (pos->flags & SWP_HIDEWINDOW) w->shownFlag = false;
+        }
+        break;
     case WM_APP + 9:
         if (FakeWindow* w = WindowFromFrame(h))
-            if (!w->titleBar && !w->xlmHidden) AttachTitleBar(w);
+            if (w->docksDown && !w->stuck) {
+                w->docksDown = false;
+                if (!w->titleBar) AttachTitleBar(w);
+            }
         return 0;
     case WM_APP + 10:
         if (FakeWindow* w = WindowFromFrame(h)) DetachTitleBar(w);
@@ -452,6 +468,8 @@ static LRESULT CALLBACK FrameProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_ACTIVATE:
         if (LOWORD(wp) != WA_INACTIVE) {
             FakeWindow* w = WindowFromFrame(h);
+            if (w && w->docksDown && w->shownFlag && !w->stuck)
+                PostMessageW(h, WM_APP + 9, 0, 0);  // activated while on screen: Excel puts the ribbon back
             if (w && g_app->active != w) {
                 g_app->active = w;
                 Fire(XL_WindowActivate, { VDisp(w->wb), VDisp(w) });
@@ -731,25 +749,13 @@ static void SetupApp() {
     });
     a->ribbonBar.Add(L"Visible", [](WORD, DISPPARAMS*, VARIANT* r) { return RetBool(r, true); });
     a->Add(L"DisplayFullScreen", [](WORD, DISPPARAMS*, VARIANT* r) { return RetBool(r, false); });
-    a->Add(L"ExecuteExcel4Macro", [a](WORD, DISPPARAMS* p, VARIANT* r) {
-        std::wstring m = ArgStr(p, 0);
-        for (wchar_t& c : m) c = (wchar_t)towupper(c);
-        FakeWindow* w = a->active;
-        if (m == L"GET.TOOLBAR(7,\"RIBBON\")") {
-            g_xlmGets++;
-            return RetBool(r, !(w && w->xlmHidden));
-        }
-        if (m == L"SHOW.TOOLBAR(\"RIBBON\",TRUE)" || m == L"SHOW.TOOLBAR(\"RIBBON\",FALSE)") {
-            bool show = m.find(L"TRUE") != std::wstring::npos;
-            if (show) g_xlmShows++;
-            if (w) {
-                w->xlmHidden = !show;
-                if (show && !w->titleBar) AttachTitleBar(w);
-                if (!show && w->titleBar) DetachTitleBar(w);
-            }
-            return RetBool(r, true);
-        }
-        return (HRESULT)DISP_E_EXCEPTION;
+    a->Add(L"CutCopyMode", [](WORD, DISPPARAMS*, VARIANT* r) {
+        return g_cutCopy ? RetLong(r, g_cutCopy) : RetBool(r, false);
+    });
+    // Real Excel could put such a call into a worksheet cell: the add-in must never use it.
+    a->Add(L"ExecuteExcel4Macro", [](WORD, DISPPARAMS*, VARIANT* r) {
+        g_xlmCalls++;
+        return RetBool(r, true);
     });
     a->workbooksColl.Add(L"Count", [a](WORD, DISPPARAMS*, VARIANT* r) { return RetLong(r, (long)a->workbooks.size()); });
     a->workbooksColl.Add(L"Item", [a](WORD, DISPPARAMS* p, VARIANT* r) {
@@ -967,6 +973,17 @@ static void BreakRibbon(FakeWindow* w) {
     w->sizeAtShow = { rc.right, rc.bottom };
     LayoutFrame(w->frame);
 }
+// Simulates Excel taking a window's ribbon down while it stays on screen (as hiding it does).
+static void BreakTitleBar(FakeWindow* w) {
+    w->docksDown = true;
+    DetachTitleBar(w);
+}
+static int BrokenShown() {  // windows on screen without their ribbon and title bar
+    int n = 0;
+    for (FakeWindow* w : g_app->AllWindows())
+        if (IsWindowVisible(w->frame) && !w->titleBar) n++;
+    return n;
+}
 static int ShownEarly() {
     int n = 0;
     for (FakeWindow* w : g_app->AllWindows())
@@ -1055,6 +1072,7 @@ int main() {
           "Budget is on screen, Book3's window is hidden (%d visible)", VisibleFrames());
     Check(SameRect(w1->frame, w3->frame), "Budget's window took exactly Book3's place");
     Check(GetForegroundWindow() == w1->frame, "Budget's window is in front");
+    Check(w1->titleBar && BrokenShown() == 0, "and it has its ribbon and title bar right away (no repair needed)");
     CheckLayout(w1, "after switch");
     SaveShot(w1->frame, (tag + "02_after_switch.bmp").c_str());
     RECT groupRect;
@@ -1159,6 +1177,8 @@ int main() {
           "another tab took its place in the same window (%d visible)", VisibleFrames());
     for (FakeWindow* w : g_app->AllWindows())
         Check(TabCount(StripOf(w)) == 3, "strip of %s shows 3 tabs", Narrow(w->wb->name).c_str());
+    Pump(500);
+    Check(BrokenShown() == 0, "the workbook that took the closed one's place has its ribbon");
 
     // ---- keyboard: Ctrl+Alt+Right / Ctrl+Alt+Left ----
     FakeWindow* kb = g_app->active;
@@ -1173,6 +1193,7 @@ int main() {
     Pump(700);
     Check(g_app->active == kb, "Ctrl+Alt+Left switches back");
     Check(VisibleFrames() == 1, "one window on screen after keyboard switching (%d)", VisibleFrames());
+    Check(BrokenShown() == 0, "every window shown by the keyboard switching has its ribbon");
 
     // ---- while a cell is being edited, tabs do not switch ----
     g_ready = false;
@@ -1194,6 +1215,7 @@ int main() {
     GetWindowRect(hiddenW->frame, &hr2);
     Check(IsWindowVisible(hiddenW->frame) && VisibleFrames() == 1 && EqualRect(&hr2, &groupRect),
           "a workbook Excel activates by itself comes on screen in the same place");
+    Check(hiddenW->titleBar, "with its ribbon (Excel activated it while it was hidden; it is activated again)");
 
     // ---- something shows a hidden window again: it is hidden again ----
     FakeWindow* reshow = nullptr;
@@ -1215,6 +1237,7 @@ int main() {
     Pump(1400);
     Check(VisibleFrames() == 1 && IsWindowVisible(shownBefore->frame), "when Excel is visible again, one window (%d)",
           VisibleFrames());
+    Check(shownBefore->titleBar, "and it has its ribbon (repaired after the macro showed it)");
 
     // ---- many workbooks: tabs shrink, then overflow with an 'all tabs' button ----
     while (g_app->AllWindows().size() < 11) {  // like pressing Ctrl+N several times
@@ -1373,7 +1396,20 @@ int main() {
         CheckLayout(w, "ribbon shown again");
     }
 
-    // ---- the window loses Office's title bar and its ribbon (Windows' plain title bar is shown) ----
+    // ---- something copied in one workbook can be pasted in another: switching keeps cut/copy mode ----
+    {
+        FakeWindow* from = g_app->active;
+        HWND sc = StripOf(from);
+        g_cutCopy = 1;
+        Click(sc, Center(TabRect(sc, ActiveTabIndex(sc) == 0 ? 1 : 0)));
+        Pump(800);
+        FakeWindow* to = g_app->active;
+        Check(to != from && g_cutCopy == 1, "switching tabs keeps what was copied (cut/copy mode still on)");
+        Check(to->titleBar && BrokenShown() == 0, "and the workbook switched to has its ribbon and title bar");
+        g_cutCopy = 0;
+    }
+
+    // ---- the window loses Office's title bar and its ribbon later (Windows' plain title bar is shown) ----
     {
         FakeWindow* w = g_app->active;
         ActivateFake(w);
@@ -1381,7 +1417,7 @@ int main() {
         int healthyFrame = FrameTop(w), goodTop = ContentTopOf(w);
         RECT before = ScreenWindow(w->frame);
         int hidesBefore = w->hides;
-        DetachTitleBar(w);
+        BreakTitleBar(w);
         Check(FrameTop(w) > healthyFrame + 10, "simulated failure: Windows' title bar is shown (frame %d -> %d px)",
               healthyFrame, FrameTop(w));
         Pump(3000);
@@ -1389,7 +1425,7 @@ int main() {
         Check(w->titleBar && ContentTopOf(w) == goodTop && FrameTop(w) == healthyFrame,
               "a window without its title bar and ribbon gets them back (grid at %d px, expected %d px)",
               ContentTopOf(w), goodTop);
-        Check(w->hides > hidesBefore, "by showing it again (%d time(s))", w->hides - hidesBefore);
+        Check(w->hides == hidesBefore, "by activating it anew, without hiding it (%d hides)", w->hides - hidesBefore);
         Check(IsWindowVisible(w->frame) && g_app->active == w && GetForegroundWindow() == w->frame &&
                   EqualRect(&before, &after) && VisibleFrames() == 1,
               "it stays the active window, in front, in the same place (%d visible)", VisibleFrames());
@@ -1397,35 +1433,38 @@ int main() {
         SaveShot(w->frame, (tag + "08_after_titlebar_repair.bmp").c_str());
     }
 
-    // ---- Excel itself reports the ribbon as hidden: its own show-ribbon command is used ----
-    {
-        FakeWindow* w = g_app->active;
-        int goodTop = ContentTopOf(w);
-        int hidesBefore = w->hides, showsBefore = g_xlmShows;
-        g_reshowFixes = false;  // showing the window again would not help here
-        w->xlmHidden = true;
-        DetachTitleBar(w);
-        Pump(3000);
-        Check(w->titleBar && ContentTopOf(w) == goodTop && g_xlmShows > showsBefore,
-              "when Excel reports the ribbon as hidden, Excel's show-ribbon command brings it back (grid at %d px)",
-              ContentTopOf(w));
-        Check(w->hides == hidesBefore, "without hiding the window (%d hides)", w->hides - hidesBefore);
-        g_reshowFixes = true;
-    }
-
-    // ---- nothing helps: a few attempts only; then Restore Ribbon from the tab menu ----
+    // ---- the same while something is copied: repaired, and the copy can still be pasted ----
     {
         FakeWindow* w = g_app->active;
         int hidesBefore = w->hides;
-        g_reshowFixes = false;
-        DetachTitleBar(w);
+        g_cutCopy = 1;
+        BreakTitleBar(w);
+        Pump(3000);
+        Check(w->titleBar && g_cutCopy == 1 && w->hides == hidesBefore,
+              "a ribbon lost while cells are copied is repaired and cut/copy mode stays on (%d hides)",
+              w->hides - hidesBefore);
+        g_cutCopy = 0;
+    }
+
+    // ---- nothing helps: never hidden while something is copied; a few attempts; then Restore Ribbon ----
+    {
+        FakeWindow* w = g_app->active;
+        int hidesBefore = w->hides;
+        w->stuck = true;
+        g_cutCopy = 1;
+        BreakTitleBar(w);
+        Pump(7000);
+        Check(!w->titleBar && w->hides == hidesBefore && g_cutCopy == 1,
+              "while cells are copied, a window that is not repaired yet is never hidden (%d hides; copy %s)",
+              w->hides - hidesBefore, g_cutCopy ? "kept" : "lost");
+        g_cutCopy = 0;
         Pump(9000);
         int tries = w->hides - hidesBefore;
-        Check(!w->titleBar && tries >= 1 && tries <= 4, "a window nothing can repair gets only a few attempts (%d in 9 s)",
-              tries);
+        Check(!w->titleBar && tries >= 1 && tries <= 4,
+              "once nothing is copied: a window nothing can repair gets only a few attempts (%d in 9 s)", tries);
         Check(IsWindowVisible(w->frame) && g_app->active == w && VisibleFrames() == 1,
               "and it stays on screen as the active window (%d visible)", VisibleFrames());
-        g_reshowFixes = true;
+        w->stuck = false;
         HWND sw = StripOf(w);
         RunCmd(sw, CMD_RESTORE_RIBBON, ActiveTabIndex(sw), 0);
         Pump(1200);
@@ -1449,7 +1488,15 @@ int main() {
     Check(TabCount(StripOf(T)) == 1 && TabCount(sA) == nA - 1, "the tab left the first window (%d -> %d tabs)", nA,
           TabCount(sA));
     Check(GroupOfWin(T) != GroupOfWin(A) && GroupOfWin(T) != 0, "it is a separate tab group");
-    Check(!SameRect(T->frame, A->frame), "the new window is offset so both can be seen");
+    {
+        RECT rt = ScreenWindow(T->frame), ra = ScreenWindow(A->frame);
+        Check(!SameRect(T->frame, A->frame),
+              "the new window is offset so both can be seen (new %ld,%ld-%ld,%ld zoomed=%d, old %ld,%ld-%ld,%ld zoomed=%d)",
+              rt.left, rt.top, rt.right, rt.bottom, (int)IsZoomed(T->frame), ra.left, ra.top, ra.right, ra.bottom,
+              (int)IsZoomed(A->frame));
+    }
+    Pump(300);
+    Check(BrokenShown() == 0, "both windows have their ribbon after Move to New Window");
     CheckLayout(T, "split window");
     SaveShot(T->frame, (tag + "07_split.bmp").c_str());
 
@@ -1472,6 +1519,8 @@ int main() {
     Check(TabCount(sU) == 2 && Narrow(TabCaption(sU, 1)) == capU, "it was added as the last tab of that window: %s",
           Captions(sU).c_str());
     Check(TabCount(sA) == nA - 2, "the first window kept its other %d tabs", TabCount(sA));
+    Pump(300);
+    Check(BrokenShown() == 0, "every window on screen has its ribbon after Move to Window");
 
     // keyboard switching stays within a window's own tabs
     SendHotkey(VK_LEFT);
@@ -1506,6 +1555,14 @@ int main() {
     Pump(600);
     Check(VisibleFrames() == total, "single-window mode off: all %d workbook windows visible (%d)", total, VisibleFrames());
     Check(TabCount(StripOf(g_app->active)) == total, "every window lists every tab");
+    {
+        FakeWindow* user = g_app->active;
+        Pump(3000);
+        Check(BrokenShown() == 0, "every window shown again gets its ribbon (each is activated for a moment) - %d without",
+              BrokenShown());
+        Check(g_app->active == user && GetForegroundWindow() == user->frame,
+              "and the window the user works in stays the active one");
+    }
     CallByName(addinDisp, L"WT_OnCheck", { VDisp(&ctlSingle), VBool(true) }, nullptr);
     Pump(900);
     Check(VisibleFrames() == 1, "single-window mode on again: one window (%d)", VisibleFrames());
@@ -1541,6 +1598,7 @@ int main() {
     Check(VisibleFrames() == 1, "re-connected: one window again (%d)", VisibleFrames());
 
     Check(ShownEarly() == 0, "no window was ever shown before Excel had set it up (%d were)", ShownEarly());
+    Check(g_xlmCalls == 0, "the add-in never asks Excel to run Excel 4.0 macro functions (%d calls)", g_xlmCalls);
 
     // ---- shutdown ----
     addin->OnBeginShutdown(&custom);
