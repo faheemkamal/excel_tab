@@ -20,8 +20,9 @@ It is a small native add-in (two DLLs, about 300 KB each, no .NET or other runti
 
 ## Install
 
-1. Download `release/WorkbookTabs-1.1.4.zip` from this repository and **extract it**
-   (right-click → *Extract All…*).
+1. Download `WorkbookTabs-<version>.zip` from the
+   [latest release](https://github.com/faheemkamal/excel_tab/releases/latest) (it is also in this
+   repository's `release` folder) and **extract it** (right-click → *Extract All…*).
 2. Close Excel.
 3. Double-click **`Install.cmd`** in the extracted folder.
 4. Start Excel.
@@ -164,6 +165,17 @@ Windows with [MSYS2](https://www.msys2.org/) (`pacman -S mingw-w64-x86_64-gcc mi
 ./build.sh      # -> build/x64/WorkbookTabs64.dll and build/x86/WorkbookTabs32.dll
 ./package.sh    # -> release/WorkbookTabs-1.1.4.zip (DLLs + installer)
 ```
+
+### Publishing a version
+
+1. Set the new version in `package.sh` (`VERSION=`), `src/common.h` (`WT_VERSION`) and
+   `src/version.rc`.
+2. Run `./package.sh` and commit the new `release/WorkbookTabs-<version>.zip` (remove the old one).
+3. Add a section `## <version> – <date>` at the top of `CHANGELOG.md`.
+4. Merge into `main`. The **Publish release** workflow (`.github/workflows/release.yml`) then
+   tags that commit `v<version>` and publishes the release with the zip and that changelog
+   section - once per version. It can also be started by hand: **Actions** tab → *Publish
+   release* → *Run workflow*.
 
 ### Tests
 
